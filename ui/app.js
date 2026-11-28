@@ -4,6 +4,11 @@ const byId = (id) => document.getElementById(id);
 const api = window.studio;
 const defaultModel = 'gemini-3.5-flash-lite';
 const sceneLimit = 150;
+const clipFields = {
+  primary: { path: 'clipPath', id: 'clipId', start: 'clipStartSeconds', control: 'scene-footage', trim: 'scene-trim-in' },
+  secondary: { path: 'secondaryClipPath', id: 'secondaryClipId', start: 'secondaryClipStartSeconds',
+    control: 'scene-secondary-footage', trim: 'scene-secondary-trim-in' },
+};
 const examplePrompt = 'Make a punchy 60-second commentary video about why the sky is blue and sunsets turn red. Open with a question and use atmospheric footage.';
 const state = {
   project: null,
@@ -35,7 +40,7 @@ const studioButtons = [
   'generate', 'blank-project', 'revise', 'load-demo', 'build-preview', 'preview-scene', 'open-review',
   'tab-script', 'tab-scene', 'tab-sources', 'tab-footage', 'approve-export', 'show-export',
   'add-scene', 'move-scene-earlier', 'move-scene-later', 'duplicate-scene', 'delete-scene',
-  'caption-style', 'video-layout',
+  'caption-style', 'video-layout', 'visual-layout',
 ];
 
 function node(tag, className, value) {
@@ -197,6 +202,7 @@ function renderControls() {
   byId('video-controls').hidden = !hasProject;
   byId('caption-style').value = state.project?.captionStyle || 'punch';
   byId('video-layout').value = state.project?.aspect || 'portrait';
+  byId('visual-layout').value = state.project?.visualLayout || 'split';
   byId('build-preview').hidden = fullPreview;
   byId('open-review').hidden = !fullPreview || state.view === 'preview';
   byId('preview-badge').textContent = !hasProject ? 'Sample'
@@ -428,7 +434,8 @@ function replaceScenes(scenes, selected, tab = state.tab) {
 
 function emptyScene(heading) {
   return { heading, overlay: '', narration: '', sourceIds: [], clipId: '', clipPath: '',
-    clipStartSeconds: null, durationSeconds: 0, framing: 'fill', visual: 'auto' };
+    clipStartSeconds: null, secondaryClipId: '', secondaryClipPath: '', secondaryClipStartSeconds: null,
+    durationSeconds: 0, framing: 'fill', visual: 'auto' };
 }
 
 function addScene() {
@@ -538,6 +545,49 @@ function numberInput(value, maximum, emptyValue, onInput) {
   return input;
 }
 
+function scenePanel({ panel, label, project, scene, index, visual }) {
+  const fields = clipFields[panel];
+  const footage = selectOptions([['', 'Automatic']], '', (value) => {
+    const local = value.startsWith('local:');
+    const library = value.startsWith('commons:');
+    if (local || library) visual.value = 'footage';
+    changeScene(index, {
+      [fields.path]: local ? value.slice('local:'.length) : '',
+      [fields.id]: library ? value.slice('commons:'.length) : '',
+      visual: visual.value,
+    });
+  });
+  if (project.clips?.length) {
+    const local = node('optgroup');
+    local.label = 'Imported clips';
+    for (const path of project.clips) local.append(option('local:' + path, filename(path)));
+    footage.append(local);
+  }
+  const library = (project.assets || []).filter((asset) => asset.downloadUrl || asset.path);
+  if (library.length) {
+    const commons = node('optgroup');
+    commons.label = 'Research footage';
+    for (const asset of library) commons.append(option('commons:' + asset.id, asset.title));
+    footage.append(commons);
+  }
+  footage.value = scene[fields.path] ? 'local:' + scene[fields.path] : scene[fields.id] ? 'commons:' + scene[fields.id] : '';
+  if (footage.selectedIndex === -1) footage.value = '';
+
+  const importButton = button('', 'button button-soft import-panel-clip', () => addLocalClips(index, panel), 'plus');
+  const importLabel = 'Import clip for ' + label.toLowerCase();
+  importButton.title = importLabel;
+  importButton.setAttribute('aria-label', importLabel);
+  const footageRow = node('div', 'scene-footage-row');
+  footageRow.append(inputField('Clip', fields.control, footage), importButton);
+
+  const inPoint = numberInput(scene[fields.start], 86400, null, value => changeScene(index, { [fields.start]: value }));
+  const controls = node('div', 'scene-clip-controls');
+  controls.append(footageRow, inputField('Start (sec)', fields.trim, inPoint));
+  const group = node('fieldset', 'scene-clip-group');
+  group.append(node('legend', '', label), controls);
+  return group;
+}
+
 function renderScene(container) {
   const project = state.project;
   const index = state.sceneIndex;
@@ -558,49 +608,24 @@ function renderScene(container) {
   visualRow.append(inputField('Visual', 'scene-visual', visual), inputField('Framing', 'scene-framing', framing));
   group.append(visualRow);
 
-  const footage = selectOptions([['', 'Automatic']], '', (value) => {
-    const local = value.startsWith('local:');
-    const library = value.startsWith('commons:');
-    if (local || library) visual.value = 'footage';
-    changeScene(index, {
-      clipPath: local ? value.slice('local:'.length) : '',
-      clipId: library ? value.slice('commons:'.length) : '',
-      visual: visual.value,
-    });
-  });
-  if (project.clips?.length) {
-    const local = node('optgroup');
-    local.label = 'Imported clips';
-    for (const path of project.clips) local.append(option('local:' + path, filename(path)));
-    footage.append(local);
+  const panels = node('div', 'scene-panels');
+  const split = project.visualLayout !== 'single';
+  const horizontal = project.aspect === 'landscape';
+  const firstLabel = split ? horizontal ? 'Left panel' : 'Top panel' : 'Background footage';
+  panels.append(scenePanel({ panel: 'primary', label: firstLabel, project, scene, index, visual }));
+  if (split) {
+    const secondLabel = horizontal ? 'Right panel' : 'Bottom panel';
+    panels.append(scenePanel({ panel: 'secondary', label: secondLabel, project, scene, index, visual }));
   }
-  const library = (project.assets || []).filter((asset) => asset.downloadUrl || asset.path);
-  if (library.length) {
-    const commons = node('optgroup');
-    commons.label = 'Research footage';
-    for (const asset of library) commons.append(option('commons:' + asset.id, asset.title));
-    footage.append(commons);
-  }
-  footage.value = scene.clipPath ? 'local:' + scene.clipPath : scene.clipId ? 'commons:' + scene.clipId : '';
-  if (footage.selectedIndex === -1) footage.value = '';
-
-  const importButton = button('Import clip', 'button button-soft', () => addLocalClips(index), 'plus');
-  const footageRow = node('div', 'scene-footage-row');
-  footageRow.append(inputField('Scene footage', 'scene-footage', footage), importButton);
-  group.append(footageRow);
-
-  const inPoint = numberInput(scene.clipStartSeconds, 86400, null, value => changeScene(index, { clipStartSeconds: value }));
+  group.append(panels);
   const length = numberInput(scene.durationSeconds || '', 1800, 0, value => changeScene(index, { durationSeconds: value }));
-  const timingRow = node('div', 'field-columns scene-columns');
-  timingRow.append(inputField('Clip in (sec)', 'scene-trim-in', inPoint), inputField('Scene duration (sec)', 'scene-duration', length));
-  group.append(timingRow, node('p', 'field-hint', 'Leave Clip in blank for an automatic start. A scene always runs long enough for its narration.'));
+  group.append(inputField('Scene duration (sec)', 'scene-duration', length), node('p', 'field-hint', 'A scene always runs long enough for its narration.'));
 
   function updateFootageAvailability() {
     const titleCard = visual.value === 'title';
-    for (const control of [framing, footage, importButton, inPoint]) {
-      control.toggleAttribute('data-always-disabled', titleCard);
-      control.disabled = titleCard || Boolean(state.busy);
-    }
+    panels.hidden = titleCard;
+    framing.toggleAttribute('data-always-disabled', titleCard);
+    framing.disabled = titleCard || Boolean(state.busy);
   }
   updateFootageAvailability();
   container.append(group);
@@ -751,7 +776,7 @@ function renderSourceButtons() {
   if (group) group.hidden = !hasSourceChanges();
 }
 
-async function addLocalClips(sceneIndex = null) {
+async function addLocalClips(sceneIndex = null, panel = 'primary') {
   if (state.busy) return;
   notice('');
   try {
@@ -759,8 +784,9 @@ async function addLocalClips(sceneIndex = null) {
     if (!Array.isArray(paths) || !paths.length) return;
     const clips = Array.from(new Set([...(state.project.clips || []), ...paths]));
     if (Number.isInteger(sceneIndex)) {
+      const fields = clipFields[panel];
       const scenes = state.project.scenes.map((scene, index) => index === sceneIndex
-        ? { ...scene, clipPath: paths[0], clipId: '', visual: 'footage' }
+        ? { ...scene, [fields.path]: paths[0], [fields.id]: '', visual: 'footage' }
         : scene);
       updateProject({ clips, scenes });
     } else {
@@ -802,7 +828,11 @@ function renderFootage(container) {
       item.append(node('strong', '', filename(path)));
       item.append(button('Remove', 'link-button', () => {
         const clips = project.clips.filter((clip) => clip !== path);
-        const scenes = project.scenes.map(scene => scene.clipPath === path ? { ...scene, clipPath: '' } : scene);
+        const scenes = project.scenes.map(scene => ({
+          ...scene,
+          clipPath: scene.clipPath === path ? '' : scene.clipPath,
+          secondaryClipPath: scene.secondaryClipPath === path ? '' : scene.secondaryClipPath,
+        }));
         updateProject({ clips, scenes, background: clips.length || project.background !== 'custom' ? project.background : 'auto' });
         renderEditor();
         renderControls();
@@ -948,6 +978,7 @@ function startBlankProject() {
     aspect: byId('aspect').value,
     background: 'auto',
     captionStyle: 'punch',
+    visualLayout: 'split',
     scenes: [emptyScene('Opening')],
     sources: [],
     assets: [],
@@ -1132,7 +1163,12 @@ byId('timeline-strip').addEventListener('keydown', event => {
   byId('timeline-strip').children[state.sceneIndex].focus();
 });
 byId('caption-style').addEventListener('change', event => updateProject({ captionStyle: event.target.value }));
-byId('video-layout').addEventListener('change', event => updateProject({ aspect: event.target.value }));
+for (const [id, property] of [['video-layout', 'aspect'], ['visual-layout', 'visualLayout']]) {
+  byId(id).addEventListener('change', event => {
+    updateProject({ [property]: event.target.value });
+    if (state.view === 'draft' && state.tab === 'scene') renderEditor();
+  });
+}
 byId('open-review').addEventListener('click', () => focusView('preview'));
 byId('approve-export').addEventListener('click', exportVideo);
 byId('show-export').addEventListener('click', showFile);

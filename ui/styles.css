@@ -237,7 +237,7 @@ select { min-height: 40px; }
 .preview-buttons { gap: 7px; }
 .preview-info { min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .preview-info .icon { width: 15px; height: 15px; }
-.video-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 13px; padding-top: 13px; border-top: 1px solid var(--line); }
+.video-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(106px, 1fr)); gap: 9px; margin-top: 13px; padding-top: 13px; border-top: 1px solid var(--line); }
 .video-controls label { font-size: 12px; }
 .video-controls select { min-height: 33px; padding-block: 6px; font-size: 12px; }
 
@@ -263,9 +263,14 @@ progress::-webkit-progress-value { background: var(--accent); border-radius: 99p
 .editor-fields textarea { min-height: 60px; }
 .scene-inspector-heading { margin: 0; color: var(--accent); font-size: 13px; font-weight: 660; overflow-wrap: anywhere; }
 .scene-columns { margin-top: 0; }
+.scene-panels { display: grid; gap: 11px; }
+.scene-clip-group { padding: 7px 9px 9px; border: 1px solid var(--line); border-radius: 8px; }
+.scene-clip-group legend { margin: 0; padding-inline: 5px; }
+.scene-clip-controls { display: grid; grid-template-columns: minmax(0, 1fr) 85px; gap: 8px; }
+.scene-clip-controls label { font-size: 12px; }
 .scene-footage-row { display: flex; align-items: end; gap: 8px; }
 .scene-footage-row .field { flex: 1; }
-.scene-footage-row .button { min-height: 40px; white-space: nowrap; }
+.import-panel-clip { min-height: 40px; width: 39px; flex: none; white-space: nowrap; }
 .source-list, .asset-list { display: grid; gap: 8px; }
 .source-item, .asset-item { display: grid; gap: 5px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--input); }
 .source-item p, .asset-item p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }

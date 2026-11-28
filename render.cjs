@@ -101,6 +101,19 @@ async function fileExists(file) {
   }
 }
 
+function chosenFootage(clipPath, clipId, assets, index, ordinal) {
+  if (clipPath) {
+    const file = localPath(clipPath);
+    if (file) return assets.find(asset => samePath(file, asset.path)) || { path: file, title: path.basename(file) };
+  } else if (clipId !== undefined && clipId !== null && clipId !== '') {
+    const asset = assets.find(item => String(item.id) === String(clipId));
+    if (asset) return asset;
+  } else {
+    return undefined;
+  }
+  throw new Error('Re-import or choose another ' + ordinal + ' clip for scene ' + (index + 1) + '.');
+}
+
 async function assignFootage(project, outputPath, indexOffset) {
   const assetById = new Map((project.assets || []).map(asset => [String(asset.id), asset]));
   const assets = [];
@@ -108,10 +121,9 @@ async function assignFootage(project, outputPath, indexOffset) {
     const file = localPath(asset.path);
     if (file && await fileExists(file)) assets.push({ ...asset, path: file });
   }
-  const imported = (project.clips || []).map(localPath).filter(Boolean).map(file => ({
-    path: file,
-    title: path.basename(file)
-  }));
+  const imported = (project.clips || []).map(localPath).filter(Boolean).map(file =>
+    assets.find(asset => samePath(file, asset.path)) || { path: file, title: path.basename(file) }
+  );
   const available = [...imported];
   for (const asset of assets) {
     if (!available.some(other => samePath(other.path, asset.path))) available.push(asset);
@@ -126,35 +138,41 @@ async function assignFootage(project, outputPath, indexOffset) {
     const visualSeed = hash(seed + ':' + index);
     let asset;
     let theme;
+    let secondary;
     const candidates = project.background === 'custom' && scene.visual !== 'footage' ? orderedImports : ordered;
     if (scene.visual !== 'title') {
-      if (scene.clipPath) {
-        const file = localPath(scene.clipPath);
-        if (!file) throw new Error('Re-import the local video for scene ' + (index + 1) + '.');
-        asset = { path: file, title: path.basename(file) };
-      } else if (scene.clipId !== undefined && scene.clipId !== null && scene.clipId !== '') {
-        asset = assets.find(item => String(item.id) === String(scene.clipId));
-        if (!asset) {
-          throw new Error('Download or re-import the background clip for scene ' + (index + 1) + ' before rendering.');
+      asset = chosenFootage(scene.clipPath, scene.clipId, assets, index, 'primary');
+      if (project.visualLayout !== 'single') {
+        secondary = chosenFootage(scene.secondaryClipPath, scene.secondaryClipId, assets, index, 'second');
+      }
+      if (!asset && (['custom', 'auto', 'shuffle'].includes(project.background) || scene.visual === 'footage') && candidates.length) {
+        const alternatives = secondary ? candidates.filter(candidate => !samePath(candidate.path, secondary.path)) : candidates;
+        const primaryPool = alternatives.length ? alternatives : candidates;
+        asset = primaryPool[index % primaryPool.length];
+      }
+      if (project.visualLayout !== 'single') {
+        if (!asset && secondary) asset = secondary;
+        if (asset && !secondary) {
+          const alternatives = candidates.filter(candidate => !samePath(candidate.path, asset.path));
+          secondary = alternatives.length ? alternatives[index % alternatives.length] : asset;
         }
-      } else if ((['custom', 'auto', 'shuffle'].includes(project.background) || scene.visual === 'footage') && candidates.length) {
-        asset = candidates[index % candidates.length];
       }
       if (!asset && scene.visual !== 'footage') {
         if (Object.hasOwn(THEMES, project.background)) theme = project.background;
         if (project.background === 'shuffle') theme = THEME_NAMES[(index + seed) % THEME_NAMES.length];
       }
     }
-    if (asset && samePath(asset.path, outputPath)) {
+    if ([asset, secondary].some(clip => clip && samePath(clip.path, outputPath))) {
       throw new Error('Choose an export filename different from the source footage.');
     }
-    return { ...scene, asset, theme, index, visualSeed };
+    const sameSource = Boolean(asset && secondary && samePath(asset.path, secondary.path));
+    return { ...scene, asset, secondary, sameSource, theme, index, visualSeed };
   });
 }
 
 async function confirmFootage(scenes, ffprobePath, cwd, signal) {
   const checked = new Map();
-  for (const { asset } of scenes) {
+  for (const asset of scenes.flatMap(scene => [scene.asset, scene.secondary])) {
     if (!asset || checked.has(asset.path)) continue;
     abortIfNeeded(signal);
     if (!await fileExists(asset.path)) {
@@ -427,18 +445,20 @@ function smoothEdge(lower, upper, value) {
   return position * position * (3 - 2 * position);
 }
 
-function footageShade(portrait) {
+function footageShade(portrait, split = false) {
   const [width, height] = portrait ? [192, 340] : [340, 192];
   const pixels = Buffer.alloc(width * height * 4);
   for (let row = 0; row < height; row += 1) {
     const y = row / (height - 1);
     for (let column = 0; column < width; column += 1) {
       const x = column / (width - 1);
-      const top = portrait ? 0.57 * (1 - smoothEdge(0.10, 0.59, y)) : 0.28 * (1 - smoothEdge(0.03, 0.24, y));
-      const left = portrait
+      const top = split
+        ? 0.63 * (1 - smoothEdge(0.06, 0.37, y)) * (portrait ? 1 : 1 - smoothEdge(0.30, 0.73, x))
+        : portrait ? 0.57 * (1 - smoothEdge(0.10, 0.59, y)) : 0.28 * (1 - smoothEdge(0.03, 0.24, y));
+      const left = split ? 0 : portrait
         ? 0.23 * (1 - smoothEdge(0.05, 0.82, x)) * (1 - smoothEdge(0.25, 0.66, y))
         : 0.64 * (1 - smoothEdge(0.09, 0.72, x)) * smoothEdge(0.24, 0.60, y);
-      const bottom = 0.46 * smoothEdge(0.60, 0.96, y);
+      const bottom = 0.46 * smoothEdge(split ? 0.71 : 0.60, 0.96, y);
       const alpha = 1 - (1 - top) * (1 - left) * (1 - bottom);
       pixels[(row * width + column) * 4 + 3] = Math.round(alpha * 255);
     }
@@ -451,6 +471,7 @@ function makeOverlay(project, scene) {
   const portrait = project.aspect === 'portrait';
   const [width, height] = portrait ? [1080, 1920] : [1920, 1080];
   const footage = Boolean(scene.asset);
+  const split = Boolean(scene.secondary);
   const events = [];
   const dialogue = (layer, style, content, start = 0, end = scene.duration) => {
     events.push('Dialogue: ' + [layer, assTime(start), assTime(end), style, '', 0, 0, 0, '', content].join(','));
@@ -471,27 +492,27 @@ function makeOverlay(project, scene) {
       start, end);
   };
   const x = portrait ? 74 : footage ? 96 : 150;
-  const textWidth = portrait ? 920 : footage ? 1050 : 1490;
+  const textWidth = portrait ? 920 : split ? 980 : footage ? 1050 : 1490;
   const headline = scene.heading || (!footage && !scene.overlay ? project.title : '');
   const textLength = String(headline || '').length + String(scene.overlay || '').length;
-  const copyEnd = footage ? Math.min(scene.duration, Math.max(3.5, textLength / 15 + 1.8)) : scene.duration;
+  const copyEnd = footage ? Math.min(scene.duration, Math.max(3.2, textLength / 15 + 1.5)) : scene.duration;
   const copyFade = footage && copyEnd > 1 ? '\\fad(140,240)' : '';
   const intro = { end: copyEnd, fade: copyFade };
-  const headingY = portrait ? footage ? 265 : 482 : footage ? 435 : 308;
-  const preferred = portrait ? footage ? 84 : 108 : footage ? 86 : 117;
-  const heading = fitText(headline, textWidth, () => portrait ? 3 : footage ? 3 : 2, preferred, footage ? 51 : 56);
+  const headingY = split ? (portrait ? 164 : 94) : portrait ? (footage ? 265 : 482) : (footage ? 435 : 308);
+  const preferred = split ? 68 : portrait ? (footage ? 84 : 108) : (footage ? 86 : 117);
+  const heading = fitText(headline, textWidth, () => split ? 2 : portrait || footage ? 3 : 2, preferred, split ? 47 : footage ? 51 : 56);
   const contextSize = portrait ? 26 : 27;
-  if (project.title && headline && headline !== project.title) {
+  if (!split && project.title && headline && headline !== project.title) {
     label('Context', x, headingY - (portrait ? 104 : 92), contextSize,
       wrapText(project.title.toUpperCase(), contextSize, textWidth * 1.06, 1), intro);
   }
-  if (headline || scene.overlay) rounded(x, headingY - 35, portrait ? 75 : 85, 6, 3, ACCENT, '00', intro);
+  if (!split && (headline || scene.overlay)) rounded(x, headingY - 35, portrait ? 75 : 85, 6, 3, ACCENT, '00', intro);
   label('Heading', x, headingY, heading.size, heading.lines, intro);
 
   const detailY = headingY + (heading.lines.length ? Math.ceil(heading.size * 1.14 * heading.lines.length) + (portrait ? 25 : 19) : 0);
-  const copyBottom = portrait ? footage ? 1110 : 1290 : footage ? 865 : 840;
+  const copyBottom = split ? (portrait ? 690 : 500) : portrait ? (footage ? 1110 : 1290) : (footage ? 865 : 840);
   const detail = fitText(scene.overlay, textWidth, size => Math.max(1, Math.floor((copyBottom - detailY - 39) / (size * 1.14))),
-    portrait ? 46 : 42, portrait ? 29 : 27);
+    split ? 37 : portrait ? 46 : 42, portrait ? 29 : 27);
   label('Detail', x, detailY, detail.size, detail.lines, intro);
 
   const sourceIds = new Set((scene.sourceIds || []).map(String));
@@ -500,14 +521,23 @@ function makeOverlay(project, scene) {
     const sourceLine = (sources.length === 1 ? 'Source  /  ' : 'Sources  /  ') +
       sources.map(source => source.title || source.url).join('  ·  ');
     const sourceY = detailY + Math.ceil(detail.size * 1.15 * detail.lines.length) + (detail.lines.length ? 28 : 3);
-    const creditSize = portrait ? 29 : 25;
+    const creditSize = split ? 23 : portrait ? 29 : 25;
     label('Source', x, sourceY, creditSize, wrapText(sourceLine, creditSize, textWidth, portrait ? 2 : 1), intro);
   }
-  if (scene.asset?.id) {
-    const clipLine = ['Footage', scene.asset.title, scene.asset.author, scene.asset.license].filter(Boolean).join('  ·  ');
-    const creditSize = portrait ? 26 : 23;
-    label('Credit', portrait ? 74 : 96, portrait ? 1641 : 1017, creditSize,
-      wrapText(clipLine, creditSize, portrait ? 930 : 1700, portrait ? 2 : 1));
+  const clipCredit = (asset, x, y, maxWidth, size, maxLines) => {
+    if (!asset?.id) return;
+    const line = [asset.author, asset.title, asset.license].filter(Boolean).join('  ·  ');
+    label('Credit', x, y, size, wrapText(line, size, maxWidth, maxLines));
+  };
+  if (split) {
+    const position = width * 0.60;
+    clipCredit(scene.asset, portrait ? 74 : 96, portrait ? 1074 : 1001, portrait ? 930 : position - 150, 21, 2);
+    if (!scene.sameSource) {
+      clipCredit(scene.secondary, portrait ? 74 : position + 47, portrait ? 1662 : 1001,
+        portrait ? 930 : width - position - 94, 21, 2);
+    }
+  } else {
+    clipCredit(scene.asset, portrait ? 74 : 96, portrait ? 1641 : 1017, portrait ? 930 : 1700, portrait ? 26 : 23, portrait ? 2 : 1);
   }
 
   const captionStyle = project.captionStyle || 'punch';
@@ -559,17 +589,46 @@ function makeOverlay(project, scene) {
   ].join('\n');
 }
 
-function clipOffset(scene, clipLength, warnings) {
-  if (scene.clipStartSeconds != null && scene.clipStartSeconds !== '' && Number.isFinite(Number(scene.clipStartSeconds))) {
-    const requested = Math.max(0, Number(scene.clipStartSeconds));
+function clipOffset(scene, clipLength, warnings, second = false) {
+  const requestedStart = second ? scene.secondaryClipStartSeconds : scene.clipStartSeconds;
+  if (requestedStart != null && requestedStart !== '' && Number.isFinite(Number(requestedStart))) {
+    const requested = Math.max(0, Number(requestedStart));
     const latest = clipLength > 0 ? Math.max(0, clipLength - 0.12) : requested;
     if (requested > latest) {
-      warnings.push('Scene ' + (scene.index + 1) + ' starts near the end of the clip because the requested start is beyond its usable range.');
+      warnings.push('Scene ' + (scene.index + 1) + ' starts ' + (second ? 'the second clip' : 'its footage') +
+        ' near the end because the requested start is beyond the usable range.');
     }
     return Math.min(requested, latest);
   }
+  if (second && scene.sameSource && clipLength > 0.24) {
+    const latest = clipLength - 0.12;
+    return (scene.offset + latest * 0.44) % latest;
+  }
   const availableStart = Math.max(0, clipLength - Math.min(scene.duration, clipLength * 0.70));
-  return availableStart * (0.10 + (hash(scene.visualSeed + ':start') % 1000) / 1000 * 0.80);
+  return availableStart * (0.10 + (hash(scene.visualSeed + (second ? ':second-start' : ':start')) % 1000) / 1000 * 0.80);
+}
+
+function footageInput(asset, offset) {
+  const still = /\.(?:png|jpe?g|bmp|webp)$/i.test(asset.path);
+  const motion = ['-stream_loop', '-1', ...(offset > 0 ? ['-ss', offset.toFixed(4)] : [])];
+  return [...(still ? ['-loop', '1', '-framerate', String(FPS)] : motion), '-i', asset.path];
+}
+
+function frameFootage(scene, width, height, second = false) {
+  const alternateCrop = second && scene.sameSource;
+  const fit = scene.framing === 'fit' && !alternateCrop;
+  const seed = second ? scene.visualSeed + ':second' : scene.visualSeed;
+  const x = alternateCrop ? '0.73' : (0.43 + (hash(seed + ':x') % 100) / 100 * 0.14).toFixed(4);
+  const y = alternateCrop ? '0.31' : (0.46 + (hash(seed + ':y') % 100) / 100 * 0.10).toFixed(4);
+  const scaleW = alternateCrop ? Math.ceil(width * 0.66) * 2 : width;
+  const scaleH = alternateCrop ? Math.ceil(height * 0.66) * 2 : height;
+  return [
+    'scale=' + scaleW + ':' + scaleH + ':force_original_aspect_ratio=' + (fit ? 'decrease' : 'increase') +
+      ':force_divisible_by=2:flags=bicubic:out_color_matrix=bt709:out_range=tv',
+    fit ? 'pad=' + width + ':' + height + ':(ow-iw)/2:(oh-ih)/2:color=0x14151B'
+      : 'crop=' + width + ':' + height + ':(iw-ow)*' + x + ':(ih-oh)*' + y,
+    'fps=' + FPS, 'setsar=1', 'setpts=PTS-STARTPTS', 'format=yuv420p'
+  ].join(',');
 }
 
 async function renderScene({ project, scene, index, width, height, cwd, ffmpegPath, preview, signal, progress }) {
@@ -580,22 +639,32 @@ async function renderScene({ project, scene, index, width, height, cwd, ffmpegPa
   let filters;
   let video;
   if (scene.asset) {
-    const still = /\.(?:png|jpe?g|bmp|webp)$/i.test(scene.asset.path);
-    const motion = ['-stream_loop', '-1', ...(scene.offset > 0 ? ['-ss', scene.offset.toFixed(4)] : [])];
-    input = [...(still ? ['-loop', '1', '-framerate', String(FPS)] : motion), '-i', scene.asset.path, '-i', 'shade.pam'];
-    const fit = scene.framing === 'fit';
-    const x = (0.43 + (hash(scene.visualSeed + ':x') % 100) / 100 * 0.14).toFixed(4);
-    const y = (0.46 + (hash(scene.visualSeed + ':y') % 100) / 100 * 0.10).toFixed(4);
-    const videoFilters = [
-      'scale=' + width + ':' + height + ':force_original_aspect_ratio=' + (fit ? 'decrease' : 'increase') +
-        ':force_divisible_by=2:flags=bicubic:out_color_matrix=bt709:out_range=tv',
-      fit ? 'pad=' + width + ':' + height + ':(ow-iw)/2:(oh-ih)/2:color=0x14151B'
-        : 'crop=' + width + ':' + height + ':(iw-ow)*' + x + ':(ih-oh)*' + y,
-      'fps=' + FPS, 'setsar=1', 'setpts=PTS-STARTPTS', 'format=yuv420p'
-    ];
-    const graph = '[0:v:0]' + videoFilters.join(',') + '[base];[1:v]scale=' + width + ':' + height +
-      ':flags=bilinear,format=yuva420p[shade];[base][shade]overlay=eof_action=repeat,' + finish + '[out]';
-    filters = ['-filter_complex_threads', '2', '-filter_complex', graph];
+    input = footageInput(scene.asset, scene.offset);
+    let graph;
+    if (scene.secondary) {
+      const portrait = project.aspect === 'portrait';
+      const seam = Math.floor((portrait ? height : width) * 0.30) * 2;
+      const line = preview ? 2 : 4;
+      const divider = portrait
+        ? 'drawbox=x=0:y=' + (seam - line / 2) + ':w=iw:h=' + line
+        : 'drawbox=x=' + (seam - line / 2) + ':y=0:w=' + line + ':h=ih';
+      const primaryFilter = frameFootage(scene, portrait ? width : seam, portrait ? seam : height);
+      const secondaryFilter = frameFootage(scene, portrait ? width : width - seam, portrait ? height - seam : height, true);
+      input.push(...footageInput(scene.secondary, scene.secondaryOffset), '-i', 'shade-split.pam');
+      graph = [
+        '[0:v:0]' + primaryFilter + '[primary]',
+        '[1:v:0]' + secondaryFilter + '[secondary]',
+        '[primary][secondary]' + (portrait ? 'vstack' : 'hstack') +
+          '=inputs=2:shortest=1,' + divider + ':color=0x16161B@0.78:t=fill[base]'
+      ];
+    } else {
+      input.push('-i', 'shade.pam');
+      graph = ['[0:v:0]' + frameFootage(scene, width, height) + '[base]'];
+    }
+    const shadeInput = scene.secondary ? 2 : 1;
+    graph.push('[' + shadeInput + ':v]scale=' + width + ':' + height + ':flags=bilinear,format=yuva420p[shade]',
+      '[base][shade]overlay=eof_action=repeat,' + finish + '[out]');
+    filters = ['-filter_complex_threads', '2', '-filter_complex', graph.join(';')];
     video = '[out]';
   } else {
     const artFilters = [];
@@ -648,8 +717,11 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
   try {
     const scenes = await assignFootage(project, target, sceneIndexOffset);
     const clipLengths = await confirmFootage(scenes, ffprobePath, temp, signal);
-    if (scenes.some(scene => scene.asset)) {
+    if (scenes.some(scene => scene.asset && !scene.secondary)) {
       await fs.writeFile(path.join(temp, 'shade.pam'), footageShade(project.aspect === 'portrait'));
+    }
+    if (scenes.some(scene => scene.secondary)) {
+      await fs.writeFile(path.join(temp, 'shade-split.pam'), footageShade(project.aspect === 'portrait', true));
     }
     for (const theme of new Set(scenes.map(scene => scene.theme).filter(Boolean))) {
       await fs.writeFile(path.join(temp, theme + '.ppm'), artImage(theme, project.aspect === 'portrait'));
@@ -661,6 +733,7 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
     for (const scene of scenes) {
       if (scene.asset) scene.offset = clipOffset(scene, clipLengths.get(scene.asset.path), warnings);
       else if (scene.visual === 'footage') warnings.push('Scene ' + (scene.index + 1) + ' uses a title because footage is unavailable.');
+      if (scene.secondary) scene.secondaryOffset = clipOffset(scene, clipLengths.get(scene.secondary.path), warnings, true);
       if (scene.narrationExtended) warnings.push('Scene ' + (scene.index + 1) + ' was extended to ' + scene.duration.toFixed(1) + ' seconds to keep the narration intact.');
     }
     const width = (project.aspect === 'portrait' ? 1080 : 1920) / (preview ? 2 : 1);

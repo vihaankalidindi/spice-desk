@@ -5,12 +5,14 @@ Splice Desk turns a prompt into an editable commentary-video draft. It finds sou
 ## Get started
 
 1. Download the Windows x64 installer from the [latest release](../../releases/latest), run it on a 64-bit Windows 11 PC, and open Splice Desk.
-2. Choose **Try sample** for an offline cut with real footage, or **Start blank project** to build a video by hand.
+2. Choose **Try sample** for an offline cut with two moving visuals, or **Start blank project** to build a video by hand.
 3. To generate a first cut, add a Google AI Studio Gemini key in **Settings**, then enter a prompt. A free-tier project can use the app within Google's quotas. Short-form supports targets of 15 seconds to 3 minutes and long-form supports 3 to 30 minutes. Both can be vertical or landscape.
-4. Use the scene timeline to select, reorder, add, duplicate, or remove scenes. **Script** edits the narration and foreground. **Scene** lets you choose footage or a title card, set a clip in-point and scene duration, and fit or fill the frame.
+4. Use the scene timeline to select, reorder, add, duplicate, or remove scenes. **Script** edits narration and foreground text. **Scene** lets you pick the first and second clips, set their in-points, choose the scene duration, and fit or fill the frame.
 5. Preview individual scenes as you work, then build a fresh full preview and choose **Approve and export**.
 
-Target length guides the script. The actual duration follows the generated narration and pacing. Both layouts export a 1080p H.264/AAC MP4 at 30 frames per second. The export includes a separate text file with links and footage credits for use when publishing.
+The default two-panel layout keeps both visuals moving at once. It stacks the shots vertically in portrait and puts them side by side in landscape. Choose **Full frame** to use one visual. The voice reads the on-screen captions.
+
+Target length guides the script. The actual duration follows the narration and pacing. Both formats export a 1080p H.264 MP4 at 30 frames per second with AAC narration when present. The export includes a separate file for links and footage credits.
 
 The sample uses excerpts from real footage recorded above clouds, from the ISS, and at Grand Canyon National Park. [Sample footage credits](assets/demo-footage/CREDITS.md)
 

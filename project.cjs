@@ -109,6 +109,9 @@ function normalizeProject(value) {
     clipId: assetIds.has(scene?.clipId) ? scene.clipId : '',
     clipPath: clips.has(scene.clipPath) ? scene.clipPath : '',
     clipStartSeconds: sceneSeconds(scene.clipStartSeconds, null, 86400),
+    secondaryClipId: assetIds.has(scene.secondaryClipId) ? scene.secondaryClipId : '',
+    secondaryClipPath: clips.has(scene.secondaryClipPath) ? scene.secondaryClipPath : '',
+    secondaryClipStartSeconds: sceneSeconds(scene.secondaryClipStartSeconds, null, 86400),
     durationSeconds: sceneSeconds(scene.durationSeconds, 0, 1800),
     framing: scene.framing === 'fit' ? 'fit' : 'fill',
     visual: SCENE_VISUALS.has(scene.visual) ? scene.visual : 'auto',
@@ -129,6 +132,7 @@ function normalizeProject(value) {
     assets,
     background: BACKGROUNDS.has(value.background) ? value.background : 'auto',
     clips: [...clips],
+    visualLayout: value.visualLayout === 'single' ? 'single' : 'split',
     captionStyle: CAPTION_STYLES.has(value.captionStyle) ? value.captionStyle : 'punch',
     narration: true,
     warnings: list(value.warnings, 30).map(item => text(item, 550)).filter(Boolean),
@@ -145,7 +149,8 @@ function assertRenderable(project, sceneIndex) {
   const selected = sceneIndex == null ? project.scenes : [project.scenes[sceneIndex]];
   if (!selected[0]) throw new Error('Select a scene from the timeline.');
   const empty = selected.findIndex(scene =>
-    !scene.narration && !scene.heading && !scene.overlay && !scene.clipId && !scene.clipPath && !scene.durationSeconds
+    !scene.narration && !scene.heading && !scene.overlay && !scene.clipId && !scene.clipPath &&
+      !scene.secondaryClipId && !scene.secondaryClipPath && !scene.durationSeconds
   );
   if (empty >= 0) throw new Error(`Scene ${(sceneIndex ?? empty) + 1} needs narration, a visual, or a duration.`);
 }
@@ -158,18 +163,21 @@ function demoProject() {
   return normalizeProject({
     title: 'Why the sky turns blue',
     prompt: 'Make a short, curious explainer about the science behind a blue sky and a red sunset.',
-    description: 'A short documentary cut using footage of Earth from orbit and a Grand Canyon sunset.',
+    description: 'A two-panel documentary cut using footage of Earth from orbit and a Grand Canyon sunset.',
     targetSeconds: 45,
     aspect: 'portrait',
     background: 'auto',
+    visualLayout: 'split',
     assets: DEMO_FOOTAGE,
     scenes: [
       {
         heading: 'Same sun. Different sky.',
         overlay: 'The color changes with the path of the light.',
-        narration: 'In a few hours, a blue sky can turn bright orange. The difference starts with the path sunlight takes through the air.',
+        narration: 'Look at the blue above the clouds, then at that thin blue edge around Earth. Both colors come from sunlight traveling through air.',
         clipId: 'demo-daylight',
         clipStartSeconds: 0,
+        secondaryClipId: 'demo-orbit',
+        secondaryClipStartSeconds: 0,
         sourceIds: ['nasa-blue-sky'],
       },
       {
@@ -177,23 +185,29 @@ function demoProject() {
         overlay: 'Shorter wavelengths scatter more strongly.',
         narration: 'When sunlight enters the atmosphere, molecules in the air scatter its shorter, blue wavelengths more strongly. That scattered blue light reaches you from across the sky.',
         clipId: 'demo-orbit',
-        clipStartSeconds: 0,
+        clipStartSeconds: 3,
+        secondaryClipId: 'demo-daylight',
+        secondaryClipStartSeconds: 2,
         sourceIds: ['nasa-blue-sky'],
       },
       {
         heading: 'The long way through',
         overlay: 'Sunlight crosses more air near the horizon.',
-        narration: 'At sunset, the sun sits low on the horizon. Its light has to travel through a longer stretch of air to reach your eyes.',
+        narration: 'Now watch the sun dip below the canyon rim. The low angle sends its light through a longer stretch of air before it reaches you.',
         clipId: 'demo-sunset',
         clipStartSeconds: 0,
+        secondaryClipId: 'demo-twilight',
+        secondaryClipStartSeconds: 0,
         sourceIds: ['nasa-blue-sky'],
       },
       {
         heading: 'The colors that reach us',
         overlay: 'More red and orange light reaches your eyes.',
-        narration: 'More blue light scatters along that longer path. The light left coming straight from the sun looks warmer. The next time you see a red sunset, follow the light.',
+        narration: 'As blue light scatters along that longer path, red and orange dominate the sunset. The light in both views started out the same.',
         clipId: 'demo-twilight',
-        clipStartSeconds: 0,
+        clipStartSeconds: 3,
+        secondaryClipId: 'demo-orbit',
+        secondaryClipStartSeconds: 5,
         sourceIds: ['nasa-blue-sky'],
       },
     ],

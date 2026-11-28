@@ -153,6 +153,7 @@ async function generate(payload, signal) {
     background: previous?.background || 'auto',
     clips: previous?.clips || [],
     captionStyle: previous?.captionStyle,
+    visualLayout: previous?.visualLayout,
   });
 }
 
@@ -165,12 +166,16 @@ async function prepareMedia(project, signal) {
 
   const assets = project.assets.map(asset => ({ ...asset, path: '' }));
   const warnings = [];
-  const eligible = project.scenes.filter(scene => scene.visual !== 'title' && !authorized.get(scene.clipPath));
-  const selected = new Set(eligible.filter(scene => project.background === 'auto' || scene.visual === 'footage')
-    .map(scene => scene.clipId).filter(Boolean));
+  const split = project.visualLayout === 'split';
+  const eligible = project.scenes.filter(scene => scene.visual !== 'title' && (project.background === 'auto' || scene.visual === 'footage'));
+  const selected = new Set(eligible.flatMap(scene => [
+    authorized.get(scene.clipPath) ? '' : scene.clipId,
+    split && !authorized.get(scene.secondaryClipPath) ? scene.secondaryClipId : '',
+  ]).filter(Boolean));
   const downloads = assets.filter(asset => selected.has(asset.id));
-  if (!downloads.length && !clips.length && eligible.some(scene => project.background === 'auto' || scene.visual === 'footage')) {
-    downloads.push(...assets.slice(0, 5));
+  if (eligible.length && !downloads.length && !clips.length) {
+    const additional = assets.filter(asset => !selected.has(asset.id));
+    downloads.push(...additional.slice(0, split ? 3 : 1));
   }
 
   let complete = 0;
@@ -195,11 +200,19 @@ async function prepareMedia(project, signal) {
   const readyIds = new Set(readyAssets.map(asset => asset.id));
   const scenes = project.scenes.map((scene, index) => {
     const clipPath = authorized.get(scene.clipPath) || '';
+    const secondaryClipPath = split ? authorized.get(scene.secondaryClipPath) || '' : '';
     if (scene.visual !== 'title' && scene.clipPath && !clipPath) {
       warnings.push(`Scene ${index + 1} cannot locate ${path.basename(scene.clipPath)}. Re-import the clip to use it.`);
     }
+    if (split && scene.visual !== 'title' && scene.secondaryClipPath && !secondaryClipPath) {
+      warnings.push(`Scene ${index + 1} cannot locate its second clip. Re-import ${path.basename(scene.secondaryClipPath)} to use it.`);
+    }
     const canUseAsset = scene.visual !== 'title' && (project.background === 'auto' || scene.visual === 'footage');
-    return { ...scene, clipPath, clipId: canUseAsset && readyIds.has(scene.clipId) ? scene.clipId : '' };
+    return {
+      ...scene, clipPath, secondaryClipPath,
+      clipId: canUseAsset && readyIds.has(scene.clipId) ? scene.clipId : '',
+      secondaryClipId: split && canUseAsset && readyIds.has(scene.secondaryClipId) ? scene.secondaryClipId : '',
+    };
   });
   return { project: { ...project, clips, scenes, assets: readyAssets }, warnings };
 }
