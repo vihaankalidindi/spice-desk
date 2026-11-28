@@ -3,6 +3,7 @@
 const byId = (id) => document.getElementById(id);
 const api = window.studio;
 const defaultModel = 'gemini-3.5-flash-lite';
+const sceneLimit = 150;
 const examplePrompt = 'Make a punchy 60-second commentary video about why the sky is blue and sunsets turn red. Open with a question and use atmospheric footage.';
 const state = {
   project: null,
@@ -31,8 +32,10 @@ const views = {
 
 const studioButtons = [
   'new-project', 'settings', 'open-project', 'save-project', 'fill-example',
-  'generate', 'revise', 'load-demo', 'build-preview', 'open-review',
-  'tab-script', 'tab-sources', 'tab-footage', 'approve-export', 'show-export',
+  'generate', 'blank-project', 'revise', 'load-demo', 'build-preview', 'preview-scene', 'open-review',
+  'tab-script', 'tab-scene', 'tab-sources', 'tab-footage', 'approve-export', 'show-export',
+  'add-scene', 'move-scene-earlier', 'move-scene-later', 'duplicate-scene', 'delete-scene',
+  'caption-style', 'video-layout',
 ];
 
 function node(tag, className, value) {
@@ -132,6 +135,8 @@ function renderControls() {
   const blocked = Boolean(state.busy) || !api;
   const hasProject = Boolean(state.project);
   const hasPreview = Boolean(state.preview);
+  const fullPreview = state.preview?.kind === 'full';
+  const sceneCount = state.project?.scenes.length || 0;
   const pendingSources = hasSourceChanges();
 
   for (const id of studioButtons) byId(id).disabled = blocked;
@@ -148,7 +153,16 @@ function renderControls() {
 
   byId('save-project').disabled = blocked || !hasProject;
   byId('build-preview').disabled = blocked || !hasProject || pendingSources;
-  byId('approve-export').disabled = blocked || !hasPreview || !state.previewPlayable || pendingSources;
+  byId('preview-scene').disabled = blocked || !sceneCount || pendingSources || typeof api.previewScene !== 'function';
+  byId('approve-export').disabled = blocked || !fullPreview || !state.previewPlayable || pendingSources;
+  byId('timeline').hidden = !hasProject || state.view === 'prompt';
+  byId('scene-count').textContent = String(sceneCount);
+  byId('add-scene').disabled = blocked || !sceneCount || sceneCount >= sceneLimit;
+  byId('duplicate-scene').disabled = blocked || !sceneCount || sceneCount >= sceneLimit;
+  byId('delete-scene').disabled = blocked || sceneCount <= 1;
+  byId('move-scene-earlier').disabled = blocked || state.sceneIndex <= 0;
+  byId('move-scene-later').disabled = blocked || state.sceneIndex >= sceneCount - 1;
+  refreshTimeline(blocked);
   byId('cancel-job').disabled = !state.busy || state.busy.canceling;
   byId('job-card').hidden = !state.busy;
   byId('crumb-title').textContent = state.project?.title || 'Untitled project';
@@ -176,28 +190,37 @@ function renderControls() {
   byId('empty-preview').hidden = !hasProject || hasPreview;
   byId('empty-preview-text').textContent = pendingSources
     ? 'Apply your source changes to build a new preview.'
-    : state.busy?.phase === 'preview' ? 'Assembling footage, voice, and captions…' : 'Build a preview to see your latest edits.';
+    : state.busy?.phase === 'preview' ? 'Assembling the preview…' : 'Preview a scene or the complete video.';
   byId('preview-video').hidden = !hasPreview;
   byId('viewer').classList.toggle('portrait', state.project?.aspect === 'portrait');
-  byId('build-preview').hidden = !hasProject || hasPreview;
-  byId('open-review').hidden = !hasPreview || state.view === 'preview';
-  byId('preview-badge').textContent = !hasProject ? 'Sample' : hasPreview ? state.previewPlayable ? 'Ready' : 'Loading' : 'Draft';
+  byId('preview-buttons').hidden = !hasProject;
+  byId('video-controls').hidden = !hasProject;
+  byId('caption-style').value = state.project?.captionStyle || 'punch';
+  byId('video-layout').value = state.project?.aspect || 'portrait';
+  byId('build-preview').hidden = fullPreview;
+  byId('open-review').hidden = !fullPreview || state.view === 'preview';
+  byId('preview-badge').textContent = !hasProject ? 'Sample'
+    : hasPreview ? state.previewPlayable ? fullPreview ? 'Full video' : 'Scene ' + (state.preview.sceneIndex + 1) : 'Loading' : 'Draft';
   byId('preview-badge').classList.toggle('ready', state.previewPlayable);
   byId('preview-duration').textContent = hasPreview ? durationText(state.preview.duration) : 'Target ' + durationText(state.project?.targetSeconds);
 
   byId('review-status').textContent = pendingSources
     ? 'Apply your source changes before previewing and exporting.'
-    : hasPreview
-      ? 'Play the preview to review the footage, spoken captions, and timing. Approve when you are ready to render the MP4.'
-      : 'Build a preview of the current draft to enable export.';
+    : fullPreview
+      ? 'Watch the full video and approve the cut to render the MP4.'
+      : 'Preview the complete video to enable export.';
   byId('spec-aspect').textContent = aspectText(state.project?.aspect);
-  byId('spec-duration').textContent = hasPreview ? durationText(state.preview.duration) : 'Target ' + durationText(state.project?.targetSeconds);
+  byId('spec-duration').textContent = fullPreview ? durationText(state.preview.duration) : '—';
+  const anyNarration = state.project?.scenes.some(scene => scene.narration?.trim());
+  byId('spec-audio').textContent = !anyNarration ? 'Silent'
+    : state.project.captionStyle === 'off' ? 'AI voice' : 'AI voice with synced captions';
   byId('export-complete').hidden = !state.exportPath;
 }
 
 function focusView(view) {
   if (view !== 'prompt' && !state.project) return;
   state.view = view;
+  renderTimeline();
   if (view === 'draft') renderEditor();
   renderControls();
 }
@@ -240,10 +263,10 @@ async function cancel() {
   }
 }
 
-function invalidatePreview() {
+function invalidatePreview(keepExport = false) {
   state.preview = null;
   state.previewPlayable = false;
-  state.exportPath = '';
+  if (!keepExport) state.exportPath = '';
   const video = byId('preview-video');
   if (video.hasAttribute('src')) {
     video.pause();
@@ -324,9 +347,117 @@ function option(value, label) {
 }
 
 function stepScene(index) {
+  if (!state.project?.scenes[index]) return;
+  if (state.preview?.kind === 'scene' && state.preview.sceneIndex !== index) invalidatePreview(true);
   state.sceneIndex = index;
-  renderEditor();
+  if (state.view === 'draft') {
+    if (!['script', 'scene'].includes(state.tab)) state.tab = 'script';
+    renderEditor();
+  }
+  const start = state.preview?.kind === 'full' && state.preview.sceneTimings?.[index]?.start;
+  if (state.previewPlayable && Number.isFinite(start)) byId('preview-video').currentTime = start;
   renderControls();
+}
+
+function timecode(seconds) {
+  const ticks = Math.round(Math.max(0, seconds) * 10);
+  const whole = Math.floor(ticks / 10);
+  const stamp = String(Math.floor(whole / 60)).padStart(2, '0') + ':' + String(whole % 60).padStart(2, '0');
+  return ticks % 10 ? stamp + '.' + ticks % 10 : stamp;
+}
+
+function renderTimeline() {
+  const track = byId('timeline-strip');
+  const items = (state.project?.scenes || []).map((scene, index) => {
+    const item = button('', 'timeline-scene', () => stepScene(index));
+    item.append(
+      node('span', 'timeline-index', String(index + 1).padStart(2, '0')),
+      node('span', 'timeline-title'),
+      node('span', 'timeline-time'),
+    );
+    return item;
+  });
+  track.replaceChildren(...items);
+  revealSelectedScene();
+}
+
+function refreshTimeline(blocked) {
+  const timings = state.preview?.kind === 'full' ? state.preview.sceneTimings : [];
+  for (const [index, item] of Array.from(byId('timeline-strip').children).entries()) {
+    const scene = state.project?.scenes[index];
+    if (!scene) continue;
+    const title = scene.heading || 'Untitled scene';
+    const timing = timings?.[index];
+    item.querySelector('.timeline-title').textContent = title;
+    item.querySelector('.timeline-time').textContent = timing
+      ? timecode(timing.start) + ' · ' + timing.duration.toFixed(1) + ' s'
+      : scene.durationSeconds > 0 ? scene.durationSeconds + ' s' : 'Auto timing';
+    item.title = title;
+    item.setAttribute('aria-pressed', String(index === state.sceneIndex));
+    item.tabIndex = index === state.sceneIndex ? 0 : -1;
+    item.disabled = blocked;
+  }
+  refreshPlayhead();
+}
+
+function refreshPlayhead() {
+  const timings = state.preview?.kind === 'full' ? state.preview.sceneTimings : [];
+  const current = byId('preview-video').currentTime;
+  const index = timings?.findIndex(({ start, duration }) => current >= start && current < start + duration);
+  for (const [position, item] of Array.from(byId('timeline-strip').children).entries()) {
+    item.classList.toggle('playing-scene', index === position && state.previewPlayable);
+  }
+}
+
+function revealSelectedScene() {
+  const track = byId('timeline-strip');
+  const scene = track.children[state.sceneIndex];
+  if (!scene) return;
+  if (scene.offsetLeft < track.scrollLeft) track.scrollLeft = scene.offsetLeft;
+  const right = scene.offsetLeft + scene.offsetWidth;
+  if (right > track.scrollLeft + track.clientWidth) track.scrollLeft = right - track.clientWidth;
+}
+
+function replaceScenes(scenes, selected, tab = state.tab) {
+  state.sceneIndex = selected;
+  state.tab = tab;
+  updateProject({ scenes });
+  focusView('draft');
+  revealSelectedScene();
+}
+
+function emptyScene(heading) {
+  return { heading, overlay: '', narration: '', sourceIds: [], clipId: '', clipPath: '',
+    clipStartSeconds: null, durationSeconds: 0, framing: 'fill', visual: 'auto' };
+}
+
+function addScene() {
+  const scenes = state.project?.scenes.toSpliced(state.sceneIndex + 1, 0, emptyScene(''));
+  if (!scenes || scenes.length > sceneLimit) return;
+  replaceScenes(scenes, state.sceneIndex + 1, 'script');
+  byId('scene-heading').focus();
+}
+
+function duplicateScene() {
+  const scenes = state.project?.scenes;
+  if (!scenes || scenes.length >= sceneLimit) return;
+  const scene = scenes[state.sceneIndex];
+  replaceScenes(scenes.toSpliced(state.sceneIndex + 1, 0, { ...scene }), state.sceneIndex + 1);
+}
+
+function deleteScene() {
+  const scenes = state.project?.scenes;
+  if (!scenes || scenes.length <= 1) return;
+  const remaining = scenes.toSpliced(state.sceneIndex, 1);
+  replaceScenes(remaining, Math.min(state.sceneIndex, remaining.length - 1));
+}
+
+function moveScene(direction) {
+  const scenes = state.project?.scenes.slice();
+  const selected = state.sceneIndex + direction;
+  if (!scenes?.[selected]) return;
+  [scenes[selected], scenes[state.sceneIndex]] = [scenes[state.sceneIndex], scenes[selected]];
+  replaceScenes(scenes, selected);
 }
 
 function appendNotes(container) {
@@ -348,49 +479,18 @@ function renderScript(container) {
   const title = textInput(project.title, (value) => updateProject({ title: value }), 160);
   form.append(inputField('Video title', 'video-title', title));
 
-  const sceneNavigation = node('div', 'scene-navigation');
-  const selector = node('select');
-  project.scenes.forEach((item, position) => selector.append(option(String(position), (position + 1) + ' · ' + (item.heading || 'Untitled scene'))));
-  selector.value = String(index);
-  selector.addEventListener('change', () => stepScene(Number(selector.value)));
-  sceneNavigation.append(inputField('Scene', 'scene-select', selector));
-  const arrows = node('div', 'scene-arrows');
-  for (const [label, offset] of [['Previous scene', -1], ['Next scene', 1]]) {
-    const arrow = button('', 'button button-soft', () => stepScene(index + offset), 'arrow');
-    arrow.setAttribute('aria-label', label);
-    arrow.title = label;
-    if (offset < 0) arrow.firstElementChild.classList.add('previous-icon');
-    if (!project.scenes[index + offset]) {
-      arrow.disabled = true;
-      arrow.setAttribute('data-always-disabled', '');
-    }
-    arrows.append(arrow);
-  }
-  sceneNavigation.append(arrows);
-  form.append(sceneNavigation);
+  form.append(node('h3', 'scene-inspector-heading', 'Scene ' + (index + 1)));
 
-  const heading = textInput(scene.heading, (value) => {
-    selector.options[index].textContent = (index + 1) + ' · ' + (value || 'Untitled scene');
-    changeScene(index, { heading: value });
-  }, 160);
-  const overlay = textInput(scene.overlay, (value) => changeScene(index, { overlay: value }), 320, true);
-  const narration = textInput(scene.narration, (value) => changeScene(index, { narration: value }), 3000, true);
+  const heading = textInput(scene.heading, (value) => changeScene(index, { heading: value }), 100);
+  const overlay = textInput(scene.overlay, (value) => changeScene(index, { overlay: value }), 340, true);
+  const narration = textInput(scene.narration, (value) => changeScene(index, { narration: value }), 6500, true);
   narration.rows = 5;
   form.append(
     inputField('Scene heading', 'scene-heading', heading),
-    inputField('On-screen fact', 'scene-fact', overlay),
-    inputField('Spoken captions', 'scene-narration', narration),
-    node('p', 'field-hint', 'The AI voice reads this text aloud. Caption timing updates when you rebuild the preview.'),
+    inputField('Foreground text', 'scene-fact', overlay),
+    inputField('Narration', 'scene-narration', narration),
+    node('p', 'field-hint', 'The AI voice reads this text and sets the caption timing. Leave it blank for a silent scene.'),
   );
-
-  if (project.assets?.some((asset) => asset.downloadUrl || asset.path)) {
-    const assetSelect = node('select');
-    assetSelect.append(option('', 'Automatic'));
-    for (const asset of project.assets.filter((item) => item.downloadUrl || item.path)) assetSelect.append(option(asset.id, asset.title));
-    assetSelect.value = scene.clipId || '';
-    assetSelect.addEventListener('change', () => changeScene(index, { clipId: assetSelect.value || undefined }));
-    form.append(inputField('Scene footage', 'scene-footage', assetSelect));
-  }
 
   const sourceIds = new Set(scene.sourceIds || []);
   const sceneSources = (project.sources || []).filter((source) => sourceIds.has(source.id));
@@ -404,6 +504,106 @@ function renderScript(container) {
   appendNotes(form);
   appendTopics(form);
   container.append(form);
+}
+
+function selectOptions(values, current, onChange) {
+  const select = node('select');
+  for (const [value, title] of values) select.append(option(value, title));
+  select.value = current;
+  select.addEventListener('change', () => onChange(select.value));
+  return select;
+}
+
+function numberInput(value, maximum, emptyValue, onInput) {
+  const input = node('input');
+  input.type = 'number';
+  input.min = '0';
+  input.max = String(maximum);
+  input.step = 'any';
+  input.placeholder = 'Auto';
+  input.value = value == null ? '' : String(value);
+  const read = () => input.value === ''
+    ? emptyValue
+    : Math.round(Math.max(0, Math.min(maximum, input.valueAsNumber)) * 1000) / 1000;
+  input.addEventListener('input', () => {
+    if (!input.validity.badInput) onInput(read());
+    else {
+      invalidatePreview();
+      renderControls();
+    }
+  });
+  input.addEventListener('change', () => {
+    if (input.value && !input.validity.badInput) input.value = String(read());
+  });
+  return input;
+}
+
+function renderScene(container) {
+  const project = state.project;
+  const index = state.sceneIndex;
+  const scene = project.scenes[index];
+  const group = node('div', 'editor-fields');
+  group.append(node('h3', 'scene-inspector-heading', 'Scene ' + (index + 1) + ' · ' + (scene.heading || 'Untitled scene')));
+
+  const visual = selectOptions([
+    ['auto', 'Automatic'], ['footage', 'Footage'], ['title', 'Title card'],
+  ], scene.visual || 'auto', (value) => {
+    changeScene(index, { visual: value });
+    updateFootageAvailability();
+  });
+  const framing = selectOptions([
+    ['fill', 'Fill · crop'], ['fit', 'Fit · full clip'],
+  ], scene.framing || 'fill', (value) => changeScene(index, { framing: value }));
+  const visualRow = node('div', 'field-columns scene-columns');
+  visualRow.append(inputField('Visual', 'scene-visual', visual), inputField('Framing', 'scene-framing', framing));
+  group.append(visualRow);
+
+  const footage = selectOptions([['', 'Automatic']], '', (value) => {
+    const local = value.startsWith('local:');
+    const library = value.startsWith('commons:');
+    if (local || library) visual.value = 'footage';
+    changeScene(index, {
+      clipPath: local ? value.slice('local:'.length) : '',
+      clipId: library ? value.slice('commons:'.length) : '',
+      visual: visual.value,
+    });
+  });
+  if (project.clips?.length) {
+    const local = node('optgroup');
+    local.label = 'Imported clips';
+    for (const path of project.clips) local.append(option('local:' + path, filename(path)));
+    footage.append(local);
+  }
+  const library = (project.assets || []).filter((asset) => asset.downloadUrl || asset.path);
+  if (library.length) {
+    const commons = node('optgroup');
+    commons.label = 'Research footage';
+    for (const asset of library) commons.append(option('commons:' + asset.id, asset.title));
+    footage.append(commons);
+  }
+  footage.value = scene.clipPath ? 'local:' + scene.clipPath : scene.clipId ? 'commons:' + scene.clipId : '';
+  if (footage.selectedIndex === -1) footage.value = '';
+
+  const importButton = button('Import clip', 'button button-soft', () => addLocalClips(index), 'plus');
+  const footageRow = node('div', 'scene-footage-row');
+  footageRow.append(inputField('Scene footage', 'scene-footage', footage), importButton);
+  group.append(footageRow);
+
+  const inPoint = numberInput(scene.clipStartSeconds, 86400, null, value => changeScene(index, { clipStartSeconds: value }));
+  const length = numberInput(scene.durationSeconds || '', 1800, 0, value => changeScene(index, { durationSeconds: value }));
+  const timingRow = node('div', 'field-columns scene-columns');
+  timingRow.append(inputField('Clip in (sec)', 'scene-trim-in', inPoint), inputField('Scene duration (sec)', 'scene-duration', length));
+  group.append(timingRow, node('p', 'field-hint', 'Leave Clip in blank for an automatic start. A scene always runs long enough for its narration.'));
+
+  function updateFootageAvailability() {
+    const titleCard = visual.value === 'title';
+    for (const control of [framing, footage, importButton, inPoint]) {
+      control.toggleAttribute('data-always-disabled', titleCard);
+      control.disabled = titleCard || Boolean(state.busy);
+    }
+  }
+  updateFootageAvailability();
+  container.append(group);
 }
 
 function appendTopics(container) {
@@ -551,14 +751,21 @@ function renderSourceButtons() {
   if (group) group.hidden = !hasSourceChanges();
 }
 
-async function addLocalClips() {
+async function addLocalClips(sceneIndex = null) {
   if (state.busy) return;
   notice('');
   try {
     const paths = await api.addClips();
     if (!Array.isArray(paths) || !paths.length) return;
     const clips = Array.from(new Set([...(state.project.clips || []), ...paths]));
-    updateProject({ clips, background: 'custom' });
+    if (Number.isInteger(sceneIndex)) {
+      const scenes = state.project.scenes.map((scene, index) => index === sceneIndex
+        ? { ...scene, clipPath: paths[0], clipId: '', visual: 'footage' }
+        : scene);
+      updateProject({ clips, scenes });
+    } else {
+      updateProject({ clips, background: 'custom' });
+    }
     renderEditor();
     renderControls();
   } catch (error) {
@@ -571,11 +778,11 @@ function renderFootage(container) {
   const group = node('div', 'editor-fields');
   const select = node('select');
   const choices = [
-    ['auto', 'Match clips to scenes'],
-    ['shuffle', 'Shuffle built-in backgrounds'],
-    ['violet', 'Violet background'],
-    ['ember', 'Ember background'],
-    ['ocean', 'Ocean background'],
+    ['auto', 'Match footage to scenes'],
+    ['shuffle', 'Shuffle legacy backgrounds'],
+    ['violet', 'Legacy violet background'],
+    ['ember', 'Legacy ember background'],
+    ['ocean', 'Legacy ocean background'],
     ['custom', 'Shuffle imported clips'],
   ];
   for (const [value, label] of choices) {
@@ -595,7 +802,8 @@ function renderFootage(container) {
       item.append(node('strong', '', filename(path)));
       item.append(button('Remove', 'link-button', () => {
         const clips = project.clips.filter((clip) => clip !== path);
-        updateProject({ clips, background: clips.length || project.background !== 'custom' ? project.background : 'auto' });
+        const scenes = project.scenes.map(scene => scene.clipPath === path ? { ...scene, clipPath: '' } : scene);
+        updateProject({ clips, scenes, background: clips.length || project.background !== 'custom' ? project.background : 'auto' });
         renderEditor();
         renderControls();
       }));
@@ -626,7 +834,7 @@ function renderFootage(container) {
     }
     group.append(gallery);
   } else if (!project.clips?.length) {
-    group.append(node('p', 'field-hint', 'This draft uses a built-in animated background.'));
+    group.append(node('p', 'field-hint', 'Import footage to use as a background.'));
   }
   container.append(group);
 }
@@ -635,26 +843,32 @@ function renderEditor() {
   const content = byId('draft-content');
   content.replaceChildren();
   if (!state.project) return;
-  for (const tab of ['script', 'sources', 'footage']) byId('tab-' + tab).setAttribute('aria-pressed', String(tab === state.tab));
+  for (const tab of ['script', 'scene', 'sources', 'footage']) byId('tab-' + tab).setAttribute('aria-pressed', String(tab === state.tab));
   if (state.tab === 'script') renderScript(content);
+  if (state.tab === 'scene') renderScene(content);
   if (state.tab === 'sources') renderSources(content);
   if (state.tab === 'footage') renderFootage(content);
 }
 
-async function buildPreview() {
+async function buildPreview(kind = 'full') {
   if (!state.project || hasSourceChanges() || state.busy.canceling) return;
+  const sceneIndex = state.sceneIndex;
+  invalidatePreview(true);
   state.busy.phase = 'preview';
-  updateProgress({ percent: 0, message: 'Building video preview…' });
+  updateProgress({ percent: 0, message: kind === 'scene' ? 'Building scene preview…' : 'Building video preview…' });
   renderControls();
-  const result = await api.preview({ project: state.project });
+  const result = await (kind === 'scene'
+    ? api.previewScene({ project: state.project, index: sceneIndex })
+    : api.preview({ project: state.project }));
   if (!result?.url) {
     if (state.busy.canceling || result?.canceled) return;
     throw new Error('The preview could not be opened.');
   }
-  state.preview = result;
+  state.preview = { ...result, kind, sceneIndex };
   state.previewPlayable = false;
   byId('preview-video').src = result.url;
-  focusView('preview');
+  if (kind === 'full') focusView('preview');
+  else renderControls();
   if (Array.isArray(result.warnings) && result.warnings.length) notice(result.warnings.join(' '));
 }
 
@@ -725,6 +939,24 @@ async function turnIntoDemo() {
   });
 }
 
+function startBlankProject() {
+  const long = document.querySelector('input[name="format"]:checked').value === 'long';
+  const seconds = Math.round(byId('duration').valueAsNumber * (long ? 60 : 1));
+  adoptProject({
+    title: 'Untitled video',
+    targetSeconds: Number.isFinite(seconds) ? Math.max(15, Math.min(1800, seconds)) : long ? 600 : 60,
+    aspect: byId('aspect').value,
+    background: 'auto',
+    captionStyle: 'punch',
+    scenes: [emptyScene('Opening')],
+    sources: [],
+    assets: [],
+    clips: [],
+  });
+  notice('');
+  byId('scene-narration').focus();
+}
+
 function resetProject() {
   state.project = null;
   state.savedPath = '';
@@ -777,7 +1009,7 @@ async function saveProject() {
 }
 
 async function exportVideo() {
-  if (!state.preview || !state.previewPlayable || hasSourceChanges()) return;
+  if (state.preview?.kind !== 'full' || !state.previewPlayable || hasSourceChanges()) return;
   await run('export', 'Preparing local MP4 export…', async () => {
     const result = await api.exportVideo({ project: state.project });
     if (result?.canceled || !result?.path) return;
@@ -839,7 +1071,7 @@ async function saveSettings(clearKey = false) {
 }
 
 for (const view of Object.keys(views)) byId('step-' + view).addEventListener('click', () => focusView(view));
-for (const tab of ['script', 'sources', 'footage']) {
+for (const tab of ['script', 'scene', 'sources', 'footage']) {
   byId('tab-' + tab).addEventListener('click', () => {
     state.tab = tab;
     renderEditor();
@@ -868,6 +1100,7 @@ byId('discard-project').addEventListener('click', () => {
 });
 byId('reset-dialog').addEventListener('close', () => { state.replaceAction = null; });
 byId('prompt-form').addEventListener('submit', startDraft);
+byId('blank-project').addEventListener('click', () => confirmReplacement(startBlankProject, 'Start a blank project?', 'Start blank project'));
 byId('revision-form').addEventListener('submit', reviseDraft);
 byId('fill-example').addEventListener('click', () => {
   const input = byId('prompt');
@@ -877,6 +1110,29 @@ byId('fill-example').addEventListener('click', () => {
 });
 byId('load-demo').addEventListener('click', turnIntoDemo);
 byId('build-preview').addEventListener('click', () => run('preview', 'Building video preview…', buildPreview));
+byId('preview-scene').addEventListener('click', () => run('preview', 'Building scene preview…', () => buildPreview('scene')));
+byId('add-scene').addEventListener('click', addScene);
+byId('duplicate-scene').addEventListener('click', duplicateScene);
+byId('delete-scene').addEventListener('click', deleteScene);
+byId('move-scene-earlier').addEventListener('click', () => moveScene(-1));
+byId('move-scene-later').addEventListener('click', () => moveScene(1));
+byId('timeline-strip').addEventListener('keydown', event => {
+  const count = state.project?.scenes.length || 0;
+  if (!count || state.busy) return;
+  const indexes = {
+    ArrowLeft: Math.max(0, state.sceneIndex - 1),
+    ArrowRight: Math.min(count - 1, state.sceneIndex + 1),
+    Home: 0,
+    End: count - 1,
+  };
+  if (!Object.hasOwn(indexes, event.key)) return;
+  event.preventDefault();
+  stepScene(indexes[event.key]);
+  revealSelectedScene();
+  byId('timeline-strip').children[state.sceneIndex].focus();
+});
+byId('caption-style').addEventListener('change', event => updateProject({ captionStyle: event.target.value }));
+byId('video-layout').addEventListener('change', event => updateProject({ aspect: event.target.value }));
 byId('open-review').addEventListener('click', () => focusView('preview'));
 byId('approve-export').addEventListener('click', exportVideo);
 byId('show-export').addEventListener('click', showFile);
@@ -908,6 +1164,7 @@ byId('preview-video').addEventListener('loadedmetadata', () => {
   state.previewPlayable = true;
   renderControls();
 });
+byId('preview-video').addEventListener('timeupdate', refreshPlayhead);
 
 renderControls();
 if (api) {

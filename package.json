@@ -1,6 +1,6 @@
 {
   "name": "splice-desk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "A prompt-driven desktop studio for commentary videos.",
   "main": "main.cjs",
@@ -39,6 +39,7 @@
       "build/icon.ico"
     ],
     "asar": true,
+    "asarUnpack": ["assets/demo-footage/**"],
     "npmRebuild": false,
     "afterPack": "tools/copy-voice-runtime.cjs",
     "win": {

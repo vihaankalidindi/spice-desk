@@ -5,12 +5,14 @@ Splice Desk turns a prompt into an editable commentary-video draft. It finds sou
 ## Get started
 
 1. Download the Windows x64 installer from the [latest release](../../releases/latest), run it on a 64-bit Windows 11 PC, and open Splice Desk.
-2. Choose **Try sample** to preview the editing and export workflow offline.
-3. For new prompts, create a Gemini API key in Google AI Studio and paste it into **Settings**. A free-tier project can use the app within Google's model and account quotas.
-4. Pick **Short-form** for 15 seconds to 3 minutes or **Long-form** for 3 to 30 minutes. You can choose either vertical or landscape layout. Enter a topic or a broad request, then generate the draft.
-5. Review the source links and footage. Edit a scene or describe a revision in the prompt box. Build a fresh preview after edits, then choose **Approve and export**.
+2. Choose **Try sample** for an offline cut with real footage, or **Start blank project** to build a video by hand.
+3. To generate a first cut, add a Google AI Studio Gemini key in **Settings**, then enter a prompt. A free-tier project can use the app within Google's quotas. Short-form supports targets of 15 seconds to 3 minutes and long-form supports 3 to 30 minutes. Both can be vertical or landscape.
+4. Use the scene timeline to select, reorder, add, duplicate, or remove scenes. **Script** edits the narration and foreground. **Scene** lets you choose footage or a title card, set a clip in-point and scene duration, and fit or fill the frame.
+5. Preview individual scenes as you work, then build a fresh full preview and choose **Approve and export**.
 
 Target length guides the script. The actual duration follows the generated narration and pacing. Both layouts export a 1080p H.264/AAC MP4 at 30 frames per second. The export includes a separate text file with links and footage credits for use when publishing.
+
+The sample uses excerpts from real footage recorded above clouds, from the ISS, and at Grand Canyon National Park. [Sample footage credits](assets/demo-footage/CREDITS.md)
 
 ## What runs where
 

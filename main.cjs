@@ -7,7 +7,7 @@ const { createDraft } = require('./research.cjs');
 const { renderVideo } = require('./render.cjs');
 const { createVoiceEngine } = require('./voice.cjs');
 const { createMediaRegistry, downloadVideo, importVideo, ownedVideo } = require('./media.cjs');
-const { DEFAULT_MODEL, assertNarratable, demoProject, httpsUrl, normalizeProject, projectHash } = require('./project.cjs');
+const { DEFAULT_MODEL, assertRenderable, bundledDemoFile, demoProject, httpsUrl, normalizeProject, projectHash } = require('./project.cjs');
 
 protocol.registerSchemesAsPrivileged([{
   scheme: 'studio-media',
@@ -15,6 +15,10 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 const uiFile = path.join(__dirname, 'ui', 'index.html');
+const demoFootageDir = path.join(
+  app.isPackaged ? path.join(process.resourcesPath, 'app.asar.unpacked') : __dirname,
+  'assets', 'demo-footage'
+);
 const registry = createMediaRegistry();
 let activeJob;
 let window;
@@ -148,62 +152,73 @@ async function generate(payload, signal) {
     ...draft, prompt, targetSeconds, aspect,
     background: previous?.background || 'auto',
     clips: previous?.clips || [],
+    captionStyle: previous?.captionStyle,
   });
 }
 
 async function prepareMedia(project, signal) {
-  const clips = [];
-  if (project.background === 'custom' || project.background === 'auto') {
-    for (const clip of project.clips) {
-      const owned = await ownedVideo(paths.imports, clip);
-      if (owned) clips.push(owned);
-    }
-  }
-  if (project.background === 'custom' && !clips.length) {
+  const authorized = new Map(await Promise.all(project.clips.map(async clip => [clip, await ownedVideo(paths.imports, clip)])));
+  const clips = [...new Set([...authorized.values()].filter(Boolean))];
+  if (project.background === 'custom' && !clips.length && project.scenes.some(scene => scene.visual === 'auto')) {
     throw new Error('Import a background video or choose a different background.');
   }
 
   const assets = project.assets.map(asset => ({ ...asset, path: '' }));
   const warnings = [];
-  if (project.background === 'auto') {
-    const selected = new Set(project.scenes.map(scene => scene.clipId).filter(Boolean));
-    const downloads = assets.filter(asset => selected.has(asset.id));
-    if (!downloads.length) downloads.push(...assets.slice(0, 5));
+  const eligible = project.scenes.filter(scene => scene.visual !== 'title' && !authorized.get(scene.clipPath));
+  const selected = new Set(eligible.filter(scene => project.background === 'auto' || scene.visual === 'footage')
+    .map(scene => scene.clipId).filter(Boolean));
+  const downloads = assets.filter(asset => selected.has(asset.id));
+  if (!downloads.length && !clips.length && eligible.some(scene => project.background === 'auto' || scene.visual === 'footage')) {
+    downloads.push(...assets.slice(0, 5));
+  }
 
-    let complete = 0;
-    if (downloads.length) notify({ percent: 2, message: 'Getting background footage…' });
-    for (let index = 0; index < downloads.length; index += 3) {
-      signal.throwIfAborted();
-      await Promise.all(downloads.slice(index, index + 3).map(async asset => {
-        try {
-          asset.path = await downloadVideo(asset, paths.downloads, signal);
-        } catch {
-          signal.throwIfAborted();
-          warnings.push(`Footage unavailable: ${asset.title}. The preview uses another background where needed.`);
-        }
-        complete += 1;
-        notify({ percent: 2 + Math.round(10 * complete / downloads.length), message: `Getting background footage · ${complete}/${downloads.length}` });
-      }));
-    }
+  let complete = 0;
+  if (downloads.length) notify({ percent: 2, message: 'Finding footage for your scenes…' });
+  for (let index = 0; index < downloads.length; index += 3) {
+    signal.throwIfAborted();
+    await Promise.all(downloads.slice(index, index + 3).map(async asset => {
+      try {
+        const bundledFile = bundledDemoFile(asset);
+        const bundledPath = bundledFile ? await ownedVideo(demoFootageDir, path.join(demoFootageDir, bundledFile)) : '';
+        asset.path = bundledPath || await downloadVideo(asset, paths.downloads, signal);
+      } catch {
+        signal.throwIfAborted();
+        warnings.push(`Footage unavailable: ${asset.title}. Review the replacement visual in your preview.`);
+      }
+      complete += 1;
+      notify({ percent: 2 + Math.round(10 * complete / downloads.length), message: `Preparing footage · ${complete}/${downloads.length}` });
+    }));
   }
 
   const readyAssets = assets.filter(asset => asset.path);
   const readyIds = new Set(readyAssets.map(asset => asset.id));
-  const scenes = project.scenes.map(scene => ({ ...scene, clipId: readyIds.has(scene.clipId) ? scene.clipId : '' }));
+  const scenes = project.scenes.map((scene, index) => {
+    const clipPath = authorized.get(scene.clipPath) || '';
+    if (scene.visual !== 'title' && scene.clipPath && !clipPath) {
+      warnings.push(`Scene ${index + 1} cannot locate ${path.basename(scene.clipPath)}. Re-import the clip to use it.`);
+    }
+    const canUseAsset = scene.visual !== 'title' && (project.background === 'auto' || scene.visual === 'footage');
+    return { ...scene, clipPath, clipId: canUseAsset && readyIds.has(scene.clipId) ? scene.clipId : '' };
+  });
   return { project: { ...project, clips, scenes, assets: readyAssets }, warnings };
 }
 
-async function previewVideo(payload, signal) {
+async function previewVideo(payload, signal, singleScene = false) {
   const input = normalizeProject(payload?.project);
-  assertNarratable(input);
+  const sceneIndex = singleScene ? payload?.index : null;
+  if (singleScene && !Number.isInteger(sceneIndex)) throw new Error('Select a scene from the timeline.');
+  assertRenderable(input, sceneIndex);
   reviewed = undefined;
   const { project, warnings } = await prepareMedia(input, signal);
+  const previewProject = singleScene ? { ...project, scenes: [project.scenes[sceneIndex]] } : project;
   const folder = await fs.mkdtemp(path.join(paths.previews, 'render-'));
   const outputPath = path.join(folder, 'preview.mp4');
 
   try {
     const result = await renderVideo({
-      project, outputPath, voiceEngine, signal, preview: true,
+      project: previewProject, outputPath, voiceEngine, signal, preview: true,
+      sceneIndexOffset: sceneIndex ?? 0,
       ffmpegPath: bytesPath('ffmpeg'), ffprobePath: bytesPath('ffprobe'),
       onProgress: ({ percent, message }) => notify({ percent: 12 + percent * 0.88, message }),
     });
@@ -215,8 +230,13 @@ async function previewVideo(payload, signal) {
       registry.remove(oldest.id);
       await fs.rm(oldest.folder, { recursive: true, force: true }).catch(() => {});
     }
-    reviewed = { hash: projectHash(input), project };
-    return { url: media.url, duration: result?.duration, warnings: [...warnings, ...(result?.warnings || [])] };
+    if (!singleScene) reviewed = { hash: projectHash(input), project };
+    return {
+      url: media.url,
+      duration: result?.duration,
+      sceneTimings: result?.sceneTimings,
+      warnings: [...warnings, ...(result?.warnings || [])],
+    };
   } catch (error) {
     await fs.rm(folder, { recursive: true, force: true }).catch(() => {});
     throw error;
@@ -230,7 +250,7 @@ function safeBasename(title) {
 function credits(project) {
   const lines = [project.title, '', 'Research sources'];
   for (const source of project.sources) lines.push(`- ${source.title}\n  ${source.url}`);
-  if (project.background === 'auto' && project.assets.length) {
+  if (project.assets.length) {
     lines.push('', 'Background footage');
     for (const asset of project.assets) {
       lines.push(`- ${asset.title} by ${asset.author || 'the credited creator'}\n  ${asset.url}\n  ${asset.license} ${asset.licenseUrl}\n  Footage may have been trimmed, resized, cropped, muted, or looped.`);
@@ -257,7 +277,7 @@ async function saveCredits(outputPath, project) {
 
 async function exportVideo(payload, signal) {
   const draft = normalizeProject(payload?.project);
-  assertNarratable(draft);
+  assertRenderable(draft);
   const approved = reviewed;
   if (!approved || approved.hash !== projectHash(draft)) throw new Error('Build a new preview for your current edits before exporting.');
   const selected = await dialog.showSaveDialog(window, {
@@ -306,6 +326,7 @@ function registerHandlers() {
       return choice.canceled ? [] : await Promise.all(choice.filePaths.slice(0, 20).map(file => importVideo(file, paths.imports)));
     },
     preview: payload => runJob(signal => previewVideo(payload, signal)),
+    previewScene: payload => runJob(signal => previewVideo(payload, signal, true)),
     exportVideo: payload => runJob(signal => exportVideo(payload, signal)),
     cancel: () => {
       activeJob?.controller.abort();

@@ -1,7 +1,45 @@
 const { createHash } = require('node:crypto');
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
-const BACKGROUNDS = new Set(['auto', 'shuffle', 'violet', 'ember', 'ocean', 'custom']);
+const BACKGROUNDS = new Set(['auto', 'title', 'shuffle', 'violet', 'ember', 'ocean', 'custom']);
+const CAPTION_STYLES = new Set(['punch', 'classic', 'off']);
+const SCENE_VISUALS = new Set(['auto', 'footage', 'title']);
+const DEMO_FOOTAGE = [
+  {
+    id: 'demo-daylight',
+    file: 'daylight.mp4',
+    title: 'Flight over clouds',
+    author: 'L. Shyamal',
+    license: 'CC0 1.0',
+    licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+    url: 'https://commons.wikimedia.org/wiki/File:Flight_over_clouds.webm',
+    downloadUrl: 'https://upload.wikimedia.org/wikipedia/commons/2/2d/Flight_over_clouds.webm',
+    duration: 10,
+  },
+  {
+    id: 'demo-orbit',
+    file: 'orbit.mp4',
+    title: 'Cloudy Earth from orbit',
+    author: 'NASA / Nick Hague',
+    license: 'Public domain',
+    licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+    url: 'https://commons.wikimedia.org/wiki/File:Time-lapse_Earth_Flyover_from_NASA_Astronaut_in_Space.webm',
+    downloadUrl: 'https://upload.wikimedia.org/wikipedia/commons/2/24/Time-lapse_Earth_Flyover_from_NASA_Astronaut_in_Space.webm',
+    duration: 13,
+  },
+  ...[
+    { id: 'demo-sunset', file: 'sunset.mp4', title: 'Cape Royal sunset' },
+    { id: 'demo-twilight', file: 'twilight.mp4', title: 'Cape Royal twilight' },
+  ].map(shot => ({
+    ...shot,
+    author: 'Grand Canyon National Park / National Park Service',
+    license: 'Public domain',
+    licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+    url: 'https://commons.wikimedia.org/wiki/File:Grand_Canyon_National_Park_B-roll_Video-_Cape_Royal_Sunset_-_Time-lapse_(8661965788).webm',
+    downloadUrl: 'https://upload.wikimedia.org/wikipedia/commons/2/2e/Grand_Canyon_National_Park_B-roll_Video-_Cape_Royal_Sunset_-_Time-lapse_%288661965788%29.webm',
+    duration: 12,
+  })),
+];
 
 function text(value, limit) {
   return typeof value === 'string' ? value.trim().slice(0, limit) : '';
@@ -9,6 +47,12 @@ function text(value, limit) {
 
 function list(value, limit) {
   return Array.isArray(value) ? value.slice(0, limit) : [];
+}
+
+function sceneSeconds(value, fallback, limit) {
+  if (value == null || value === '') return fallback;
+  const seconds = Number(value);
+  return Number.isFinite(seconds) ? Math.min(limit, Math.max(0, seconds)) : fallback;
 }
 
 function httpsUrl(value) {
@@ -56,13 +100,19 @@ function normalizeProject(value) {
   })).filter(asset => asset.id && asset.title && asset.url && asset.downloadUrl);
   const sourceIds = new Set(sources.map(source => source.id));
   const assetIds = new Set(assets.map(asset => asset.id));
-  const scenes = list(value.scenes, 150).map(scene => ({
+  const clips = new Set(list(value.clips, 50).map(clip => text(clip, 2000)).filter(Boolean));
+  const scenes = list(value.scenes, 150).filter(scene => scene && typeof scene === 'object').map(scene => ({
     heading: text(scene?.heading, 100),
     narration: text(scene?.narration, 6500),
     overlay: text(scene?.overlay, 340),
     sourceIds: [...new Set(list(scene?.sourceIds, 8).filter(id => sourceIds.has(id)))],
     clipId: assetIds.has(scene?.clipId) ? scene.clipId : '',
-  })).filter(scene => scene.narration || scene.heading || scene.overlay);
+    clipPath: clips.has(scene.clipPath) ? scene.clipPath : '',
+    clipStartSeconds: sceneSeconds(scene.clipStartSeconds, null, 86400),
+    durationSeconds: sceneSeconds(scene.durationSeconds, 0, 1800),
+    framing: scene.framing === 'fit' ? 'fit' : 'fill',
+    visual: SCENE_VISUALS.has(scene.visual) ? scene.visual : 'auto',
+  }));
   const topics = list(value.topics, 12).map(topic => typeof topic === 'string'
     ? text(topic, 200)
     : { title: text(topic?.title, 200), angle: text(topic?.angle || topic?.description || topic?.reason, 650) });
@@ -78,7 +128,8 @@ function normalizeProject(value) {
     sources,
     assets,
     background: BACKGROUNDS.has(value.background) ? value.background : 'auto',
-    clips: [...new Set(list(value.clips, 50).map(clip => text(clip, 2000)).filter(Boolean))],
+    clips: [...clips],
+    captionStyle: CAPTION_STYLES.has(value.captionStyle) ? value.captionStyle : 'punch',
     narration: true,
     warnings: list(value.warnings, 30).map(item => text(item, 550)).filter(Boolean),
     topics,
@@ -89,43 +140,60 @@ function projectHash(project) {
   return createHash('sha256').update(JSON.stringify(normalizeProject(project))).digest('hex');
 }
 
-function assertNarratable(project) {
-  if (!project.scenes.length) throw new Error('Generate a draft or open a project to get started.');
-  const emptyIndex = project.scenes.findIndex(scene => !scene.narration);
-  if (emptyIndex >= 0) throw new Error(`Scene ${emptyIndex + 1} needs narration before you can preview.`);
+function assertRenderable(project, sceneIndex) {
+  if (!project.scenes.length) throw new Error('Add a scene before you preview.');
+  const selected = sceneIndex == null ? project.scenes : [project.scenes[sceneIndex]];
+  if (!selected[0]) throw new Error('Select a scene from the timeline.');
+  const empty = selected.findIndex(scene =>
+    !scene.narration && !scene.heading && !scene.overlay && !scene.clipId && !scene.clipPath && !scene.durationSeconds
+  );
+  if (empty >= 0) throw new Error(`Scene ${(sceneIndex ?? empty) + 1} needs narration, a visual, or a duration.`);
+}
+
+function bundledDemoFile(asset) {
+  return DEMO_FOOTAGE.find(shot => shot.id === asset.id && shot.downloadUrl === asset.downloadUrl)?.file;
 }
 
 function demoProject() {
   return normalizeProject({
     title: 'Why the sky turns blue',
     prompt: 'Make a short, curious explainer about the science behind a blue sky and a red sunset.',
-    description: 'A short sample with original animated backgrounds and locally generated narration.',
+    description: 'A short documentary cut using footage of Earth from orbit and a Grand Canyon sunset.',
     targetSeconds: 45,
     aspect: 'portrait',
-    background: 'ocean',
+    background: 'auto',
+    assets: DEMO_FOOTAGE,
     scenes: [
       {
-        heading: 'One sun, two colors',
-        overlay: 'Why is the sky blue by day and orange at sunset?',
-        narration: 'Look up at noon, and the sky is usually blue. Wait until sunset, and that same sky can turn orange. The sun did not change color. The light just took a different path to reach you.',
+        heading: 'Same sun. Different sky.',
+        overlay: 'The color changes with the path of the light.',
+        narration: 'In a few hours, a blue sky can turn bright orange. The difference starts with the path sunlight takes through the air.',
+        clipId: 'demo-daylight',
+        clipStartSeconds: 0,
         sourceIds: ['nasa-blue-sky'],
       },
       {
-        heading: 'Light gets scattered',
-        overlay: 'Short blue wavelengths scatter more than long red wavelengths.',
-        narration: 'Sunlight contains a range of colors. When it reaches our atmosphere, the tiny molecules in the air scatter shorter wavelengths, like blue, much more than longer wavelengths, like red. That scattered blue light reaches your eyes from across the sky.',
+        heading: 'Blue light scatters',
+        overlay: 'Shorter wavelengths scatter more strongly.',
+        narration: 'When sunlight enters the atmosphere, molecules in the air scatter its shorter, blue wavelengths more strongly. That scattered blue light reaches you from across the sky.',
+        clipId: 'demo-orbit',
+        clipStartSeconds: 0,
         sourceIds: ['nasa-blue-sky'],
       },
       {
         heading: 'The long way through',
-        overlay: 'At sunset, sunlight travels through more atmosphere.',
-        narration: 'At sunset, the sun is low on the horizon. Its light travels through a longer stretch of air. More blue light scatters out of that direct path, leaving the light that reaches you looking warmer.',
+        overlay: 'Sunlight crosses more air near the horizon.',
+        narration: 'At sunset, the sun sits low on the horizon. Its light has to travel through a longer stretch of air to reach your eyes.',
+        clipId: 'demo-sunset',
+        clipStartSeconds: 0,
         sourceIds: ['nasa-blue-sky'],
       },
       {
-        heading: 'Same light, different path',
-        overlay: 'A blue afternoon and a red sunset come from the same process.',
-        narration: 'So the next time you see a red sunset, picture the light taking the long way through the atmosphere. You are seeing what is left after much of the blue has scattered away.',
+        heading: 'The colors that reach us',
+        overlay: 'More red and orange light reaches your eyes.',
+        narration: 'More blue light scatters along that longer path. The light left coming straight from the sun looks warmer. The next time you see a red sunset, follow the light.',
+        clipId: 'demo-twilight',
+        clipStartSeconds: 0,
         sourceIds: ['nasa-blue-sky'],
       },
     ],
@@ -138,4 +206,4 @@ function demoProject() {
   });
 }
 
-module.exports = { DEFAULT_MODEL, assertNarratable, commonsMedia, demoProject, httpsUrl, normalizeProject, projectHash };
+module.exports = { DEFAULT_MODEL, assertRenderable, bundledDemoFile, commonsMedia, demoProject, httpsUrl, normalizeProject, projectHash };

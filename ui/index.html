@@ -28,6 +28,8 @@
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M13 5h6v6m0-6-8 8m7 0v6H5V6h6"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="11.5" height="11.5" rx="2"/><path d="M16 8V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8.5A1.5 1.5 0 0 0 6 16h2"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M10 4.5h4M6.5 7l1 13h9l1-13m-7 3.5v5.5m3-5.5v5.5"/></symbol>
   </svg>
   <div class="shell">
     <aside class="rail" aria-label="Workspace">
@@ -77,6 +79,23 @@
           <progress id="job-progress" max="100" value="0" aria-label="Current task progress"></progress>
         </div>
 
+        <section class="panel timeline" id="timeline" aria-labelledby="timeline-heading" hidden>
+          <div class="timeline-header">
+            <div class="panel-heading">
+              <svg class="icon" aria-hidden="true"><use href="#i-film"></use></svg><h2 id="timeline-heading">Scene timeline</h2>
+              <span id="scene-count" class="timeline-count"></span>
+            </div>
+            <div class="timeline-tools" role="group" aria-label="Scene actions">
+              <button class="icon-button timeline-tool" type="button" id="move-scene-earlier" title="Move scene earlier" aria-label="Move scene earlier"><svg class="icon back-icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button>
+              <button class="icon-button timeline-tool" type="button" id="move-scene-later" title="Move scene later" aria-label="Move scene later"><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button>
+              <button class="icon-button timeline-tool" type="button" id="duplicate-scene" title="Duplicate scene" aria-label="Duplicate scene"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg></button>
+              <button class="icon-button timeline-tool delete-tool" type="button" id="delete-scene" title="Delete scene" aria-label="Delete scene"><svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg></button>
+              <button class="button button-soft" type="button" id="add-scene"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg> Add scene</button>
+            </div>
+          </div>
+          <div class="timeline-strip" id="timeline-strip" role="group" aria-label="Scenes in playback order"></div>
+        </section>
+
         <div class="editor-grid">
           <div class="edit-column">
             <section class="panel" id="prompt-panel" aria-labelledby="prompt-heading">
@@ -107,12 +126,14 @@
 
                 <button type="submit" class="button button-primary primary-action" id="generate"><svg class="icon" aria-hidden="true"><use href="#i-spark"></use></svg> Generate video draft <svg class="icon end-icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button>
               </form>
+              <button type="button" class="button button-quiet manual-action" id="blank-project"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg> Start blank project</button>
             </section>
 
             <section class="panel draft-panel" id="draft-panel" aria-labelledby="draft-heading" hidden>
               <div class="panel-heading"><svg class="icon" aria-hidden="true"><use href="#i-script"></use></svg><h2 id="draft-heading">Edit draft</h2></div>
               <div class="draft-tabs" aria-label="Draft sections">
                 <button type="button" class="text-tab" id="tab-script" aria-pressed="true">Script</button>
+                <button type="button" class="text-tab" id="tab-scene" aria-pressed="false">Scene</button>
                 <button type="button" class="text-tab" id="tab-sources" aria-pressed="false">Sources</button>
                 <button type="button" class="text-tab" id="tab-footage" aria-pressed="false">Footage</button>
               </div>
@@ -134,7 +155,7 @@
                 <div><dt>Format</dt><dd id="spec-aspect">Vertical · 9:16</dd></div>
                 <div><dt>Duration</dt><dd id="spec-duration">—</dd></div>
                 <div><dt>File</dt><dd>MP4 · 1080p · 30 fps</dd></div>
-                <div><dt>Audio</dt><dd>AI voice with synced captions</dd></div>
+                <div><dt>Audio</dt><dd id="spec-audio">AI voice with synced captions</dd></div>
               </dl>
               <button type="button" class="button button-primary primary-action" id="approve-export" disabled><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg> Approve and export</button>
               <div id="export-complete" class="export-complete" hidden>
@@ -168,8 +189,15 @@
               <div id="sample-info" class="preview-info"><svg class="icon" aria-hidden="true"><use href="#i-sound"></use></svg> AI voice and captions</div>
               <div id="preview-info" class="preview-info" hidden><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg><span id="preview-duration">—</span></div>
               <button type="button" class="button button-soft" id="load-demo"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg> Try sample</button>
-              <button type="button" class="button button-soft" id="build-preview" hidden><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg> Build preview</button>
-              <button type="button" class="button button-soft" id="open-review" hidden>Review &amp; export <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button>
+              <div class="preview-buttons" id="preview-buttons" hidden>
+                <button type="button" class="button button-quiet" id="preview-scene"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg> Preview scene</button>
+                <button type="button" class="button button-soft" id="build-preview"><svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg> Preview video</button>
+                <button type="button" class="button button-soft" id="open-review" hidden>Review &amp; export <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></button>
+              </div>
+            </div>
+            <div class="video-controls" id="video-controls" hidden>
+              <div class="field"><label for="caption-style">Caption style</label><select id="caption-style"><option value="punch">Punch</option><option value="classic">Classic</option><option value="off">Off</option></select></div>
+              <div class="field"><label for="video-layout">Video layout</label><select id="video-layout"><option value="portrait">Vertical · 9:16</option><option value="landscape">Landscape · 16:9</option></select></div>
             </div>
           </section>
         </div>
