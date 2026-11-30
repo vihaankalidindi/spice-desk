@@ -3,16 +3,28 @@ const { createHash, randomUUID } = require('node:crypto');
 const { createReadStream, promises: fs } = require('node:fs');
 const path = require('node:path');
 const { promisify } = require('node:util');
+const extractZip = require('extract-zip');
 
 const exec = promisify(execFile);
 const stage = path.resolve(__dirname, '..', 'stage');
 const downloads = path.join(stage, 'voice-downloads');
 const version = '2.0.2';
 const modelArchive = 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2';
-const ortDirectory = 'onnxruntime-win-x64-MT-Release-1.28.2';
-const nativeHashes = {
-  win: 'b49c291b694277955b5a6a06dd6b0f7f328a437e0a345befd0f7454450738079',
-  linux: '09c70eb7f9d5abee48ca135dc5ed1ab33f4df765dc38d8acf9e4969365b2eea4',
+const ortVersion = '1.28.2';
+const windowsOrt = {
+  directory: 'onnxruntime-win-x64-MT-Release-1.28.2',
+  extension: '.tar.bz2',
+  hash: 'cd7f757f7a38ce14238bc9198bee197a9430b42ec3ecadea3408dd2e832eb02e',
+};
+const macOrt = {
+  directory: 'onnxruntime-osx-arm64-1.28.2',
+  extension: '.zip',
+  hash: 'd9e5c0c79929e201f5b8eb095e6809a91ce78be9866a1bca0dfab7e20b40ae40',
+};
+const nativeTargets = {
+  win: { arch: 'x64', hash: 'b49c291b694277955b5a6a06dd6b0f7f328a437e0a345befd0f7454450738079', ort: windowsOrt },
+  linux: { arch: 'x64', hash: '09c70eb7f9d5abee48ca135dc5ed1ab33f4df765dc38d8acf9e4969365b2eea4', ort: windowsOrt },
+  darwin: { arch: 'arm64', hash: 'c8fcd883832b34f15750724df45ac209d21641cfeb0eabf3de28cd02c067106d', ort: macOrt },
 };
 
 async function sha256(file) {
@@ -49,9 +61,27 @@ async function extract(file, target, ...members) {
   await exec('tar', ['-xf', file, '-C', target, '--strip-components=1', ...members]);
 }
 
+async function extractOrtNotices(archive, directory, destination) {
+  const notices = ['LICENSE', 'ThirdPartyNotices.txt'];
+  if (!archive.endsWith('.zip')) {
+    return extract(archive, destination, ...notices.map(name => `${directory}/${name}`));
+  }
+  const unpacked = await fs.mkdtemp(path.join(downloads, 'ort-notices-'));
+  try {
+    await extractZip(archive, { dir: unpacked });
+    await fs.mkdir(destination, { recursive: true });
+    await Promise.all(notices.map(name =>
+      fs.copyFile(path.join(unpacked, directory, name), path.join(destination, name))
+    ));
+  } finally {
+    await fs.rm(unpacked, { recursive: true, force: true });
+  }
+}
+
 async function main() {
-  const platform = process.argv[2] || (process.platform === 'win32' ? 'win' : 'linux');
-  if (!Object.hasOwn(nativeHashes, platform)) throw new Error('Specify either win or linux for x64 voice staging.');
+  const platform = process.argv[2] || (process.platform === 'win32' ? 'win' : process.platform);
+  if (!Object.hasOwn(nativeTargets, platform)) throw new Error('Choose win, linux, or darwin for voice staging.');
+  const configuration = nativeTargets[platform];
   const target = path.join(stage, platform, 'voice');
   const marker = path.join(target, 'STAGED.txt');
   const stamp = `${version} ${modelArchive} with model license\n`;
@@ -61,16 +91,17 @@ async function main() {
   }
 
   await fs.mkdir(downloads, { recursive: true });
-  const nativeName = `sherpa-onnx-${platform}-x64`;
+  const nativeName = `sherpa-onnx-${platform}-${configuration.arch}`;
+  const ortName = configuration.ort.directory + configuration.ort.extension;
   const [javascript, native, model, sherpaLicense, ort, modelLicense] = await Promise.all([
     npmPackage('sherpa-onnx-node', 'dcebf1db8650a52987342accb2b9a0faba91f079ee970f90aae047202db3af57'),
-    npmPackage(nativeName, nativeHashes[platform]),
+    npmPackage(nativeName, configuration.hash),
     obtain(modelArchive, `https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/${modelArchive}`,
       '82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427'),
     obtain('sherpa-license.txt', `https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v${version}/LICENSE`,
       'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'),
-    obtain(`${ortDirectory}.tar.bz2`, `https://github.com/csukuangfj/onnxruntime-libs/releases/download/v1.28.2/${ortDirectory}.tar.bz2`,
-      'cd7f757f7a38ce14238bc9198bee197a9430b42ec3ecadea3408dd2e832eb02e'),
+    obtain(ortName, `https://github.com/csukuangfj/onnxruntime-libs/releases/download/v${ortVersion}/${ortName}`,
+      configuration.ort.hash),
     obtain('supertonic-3-openrail-m.txt', 'https://huggingface.co/Supertone/supertonic-3/raw/3cadd1ee6394adea1bd021217a0e650ede09a323/LICENSE',
       '0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f'),
   ]);
@@ -83,7 +114,7 @@ async function main() {
       extract(javascript, path.join(pending, 'node_modules', 'sherpa-onnx-node')),
       extract(native, path.join(pending, 'node_modules', nativeName)),
       extract(model, path.join(pending, 'model')),
-      extract(ort, path.join(licenses, 'onnxruntime'), `${ortDirectory}/LICENSE`, `${ortDirectory}/ThirdPartyNotices.txt`),
+      extractOrtNotices(ort, configuration.ort.directory, path.join(licenses, 'onnxruntime')),
     ]);
     await fs.copyFile(sherpaLicense, path.join(licenses, 'sherpa-onnx-LICENSE.txt'));
     await fs.copyFile(modelLicense, path.join(licenses, 'Supertonic-3-OpenRAIL-M.txt'));

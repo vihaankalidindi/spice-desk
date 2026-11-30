@@ -1,6 +1,6 @@
 {
   "name": "splice-desk",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "A prompt-driven desktop studio for commentary videos.",
   "main": "main.cjs",
@@ -11,8 +11,10 @@
   "scripts": {
     "start": "electron .",
     "stage:ffmpeg": "node tools/stage-ffmpeg.cjs",
-    "stage:windows": "npm run stage:ffmpeg && node tools/stage-voice.cjs win",
-    "package:windows": "npm run stage:windows && electron-builder --win nsis --x64 --publish never"
+    "stage:windows": "npm run stage:ffmpeg -- win && node tools/stage-voice.cjs win",
+    "stage:mac": "npm run stage:ffmpeg -- darwin && node tools/stage-voice.cjs darwin && sips -z 512 512 assets/icon.png --out stage/darwin/icon.png",
+    "package:windows": "npm run stage:windows && electron-builder --win nsis --x64 --publish never",
+    "package:mac": "npm run stage:mac && electron-builder --mac dmg --arm64 --publish never"
   },
   "devDependencies": {
     "electron": "45.4.1",
@@ -42,6 +44,20 @@
     "asarUnpack": ["assets/demo-footage/**"],
     "npmRebuild": false,
     "afterPack": "tools/copy-voice-runtime.cjs",
+    "mac": {
+      "icon": "stage/darwin/icon.png",
+      "category": "public.app-category.video",
+      "target": "dmg",
+      "identity": "-",
+      "hardenedRuntime": true,
+      "notarize": false,
+      "minimumSystemVersion": "13.0.0",
+      "artifactName": "Splice-Desk-${version}-macOS-${arch}.${ext}",
+      "extraResources": [
+        {"from": "stage/darwin/ffmpeg", "to": "ffmpeg"},
+        {"from": "stage/darwin/voice", "to": "voice"}
+      ]
+    },
     "win": {
       "icon": "build/icon.ico",
       "target": "nsis",

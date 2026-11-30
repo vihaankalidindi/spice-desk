@@ -1,4 +1,4 @@
-name: Publish Windows installer
+name: Publish desktop installers
 
 on:
   push:
@@ -67,8 +67,59 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  build-mac:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          architecture: arm64
+      - name: Read release version
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "The tag $GITHUB_REF_NAME does not match package version $version." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build and verify the Apple Silicon disk image
+        env:
+          SPLICE_RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run package:mac
+          app='release/mac-arm64/Splice Desk.app'
+          executable="$app/Contents/MacOS/Splice Desk"
+          resources="$app/Contents/Resources"
+          voice="$resources/voice/node_modules/sherpa-onnx-darwin-arm64"
+          for executable_file in "$executable" "$resources/ffmpeg/ffmpeg" "$resources/ffmpeg/ffprobe" "$voice/sherpa-onnx.node"; do
+            test "$(lipo -archs "$executable_file")" = arm64
+          done
+          codesign --verify --deep --strict "$app"
+          ELECTRON_RUN_AS_NODE=1 "$executable" tools/verify-mac.cjs "$app"
+          dmg="release/Splice-Desk-${SPLICE_RELEASE_VERSION}-macOS-arm64.dmg"
+          hdiutil verify "$dmg"
+          mkdir delivery
+          cp "$dmg" delivery/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: splice-desk-macos-v${{ steps.release.outputs.version }}
+          path: delivery/
+          if-no-files-found: error
+          compression-level: 0
+
   publish:
-    needs: build
+    needs: [build, build-mac]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -79,28 +130,36 @@ jobs:
         with:
           name: splice-desk-windows-v${{ needs.build.outputs.version }}
           path: delivery
-      - name: Attach installer and publish the release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: splice-desk-macos-v${{ needs.build.outputs.version }}
+          path: delivery
+      - name: Attach installers and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           SPLICE_RELEASE_VERSION: ${{ needs.build.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          installer="delivery/Splice-Desk-Setup-${SPLICE_RELEASE_VERSION}-x64.exe"
+          windows="delivery/Splice-Desk-Setup-${SPLICE_RELEASE_VERSION}-x64.exe"
+          mac="delivery/Splice-Desk-${SPLICE_RELEASE_VERSION}-macOS-arm64.dmg"
           source=delivery/Splice-Desk-Source.zip
-          test -s "$installer"
+          test -s "$windows"
+          test -s "$mac"
           test -s "$source"
           draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,body)
           test "$(jq -r .isDraft <<<"$draft")" = true
           notes=$(jq -r '.body // ""' <<<"$draft")
-          checksum=$(sha256sum "$installer" | cut -d' ' -f1)
+          windows_checksum=$(sha256sum "$windows" | cut -d' ' -f1)
+          mac_checksum=$(sha256sum "$mac" | cut -d' ' -f1)
           {
             if [[ -n "$notes" ]]; then
               printf '%s\n\n' "$notes"
             else
-              printf 'Download **%s** for Windows 11 x64. Choose **Try sample** to preview an example offline, or add a Gemini API key in **Settings** to generate a draft.\n\n' "${installer##*/}"
+              printf 'Choose the Windows x64 installer or the Apple Silicon disk image. Open **Try sample** for an offline demo.\n\n'
             fi
-            printf 'Installer SHA-256: `%s`\n' "$checksum"
+            printf 'Windows installer SHA-256 `%s`\n\n' "$windows_checksum"
+            printf 'Apple Silicon disk image SHA-256 `%s`\n' "$mac_checksum"
           } > "$RUNNER_TEMP/splice-desk-release.md"
-          gh release upload "$GITHUB_REF_NAME" "$installer" "$source" --repo "$GITHUB_REPOSITORY"
+          gh release upload "$GITHUB_REF_NAME" "$windows" "$mac" "$source" --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --notes-file "$RUNNER_TEMP/splice-desk-release.md"

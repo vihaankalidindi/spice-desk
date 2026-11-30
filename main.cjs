@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, ipcMain, protocol, safeStorage, shell } = require('electron');
 const { randomUUID } = require('node:crypto');
+const { existsSync } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -34,9 +35,13 @@ let quitting = false;
 function bytesPath(name) {
   const override = process.env[`SPLICE_${name.toUpperCase()}_PATH`];
   if (override) return override;
-  return app.isPackaged && process.platform === 'win32'
-    ? path.join(process.resourcesPath, 'ffmpeg', `${name}.exe`)
-    : name;
+  if (app.isPackaged && process.platform === 'win32') return path.join(process.resourcesPath, 'ffmpeg', name + '.exe');
+  if (process.platform === 'darwin') {
+    const root = app.isPackaged ? process.resourcesPath : path.join(__dirname, 'stage', 'darwin');
+    const bundled = path.join(root, 'ffmpeg', name);
+    if (app.isPackaged || existsSync(bundled)) return bundled;
+  }
+  return name;
 }
 
 async function atomicText(filename, content) {
@@ -440,9 +445,7 @@ async function start() {
   }
 
   voiceEngine = createVoiceEngine({
-    resourcesPath: app.isPackaged
-      ? process.resourcesPath
-      : path.join(__dirname, 'stage', process.platform === 'win32' ? 'win' : 'linux'),
+    resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
     cachePath: paths.voiceCache,
   });
 
@@ -461,7 +464,16 @@ if (app.requestSingleInstanceLock()) {
     dialog.showErrorBox('Splice Desk could not start', error.message);
     app.quit();
   });
-  app.on('window-all-closed', () => app.quit());
+  app.on('activate', () => {
+    if (process.platform === 'darwin' && voiceEngine && !window) openWindow();
+  });
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+    else {
+      reviewed = undefined;
+      activeJob?.controller.abort();
+    }
+  });
   app.on('before-quit', event => {
     if (!activeJob || quitting) return;
     event.preventDefault();

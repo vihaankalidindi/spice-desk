@@ -2,6 +2,7 @@
 
 const { spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
+const { availableParallelism } = require('node:os');
 const path = require('node:path');
 const { splitCaptionPhrases } = require('./voice.cjs');
 
@@ -15,7 +16,9 @@ const THEMES = {
   ocean: [[4, 15, 26], [19, 103, 141], [37, 57, 137], [19, 133, 101]]
 };
 const THEME_NAMES = Object.keys(THEMES);
-const FONT = process.platform === 'win32' ? 'Arial' : 'DejaVu Sans';
+const APPLE_SILICON = process.platform === 'darwin' && process.arch === 'arm64';
+const FONT = process.platform === 'darwin' ? 'Helvetica Neue' : process.platform === 'win32' ? 'Arial' : 'DejaVu Sans';
+const FILTER_THREADS = String(APPLE_SILICON ? Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2))) : 2);
 const ACCENT = 'FFB7CE';
 const SDR_PARAMS = 'setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709';
 
@@ -611,7 +614,8 @@ function clipOffset(scene, clipLength, warnings, second = false) {
 function footageInput(asset, offset) {
   const still = /\.(?:png|jpe?g|bmp|webp)$/i.test(asset.path);
   const motion = ['-stream_loop', '-1', ...(offset > 0 ? ['-ss', offset.toFixed(4)] : [])];
-  return [...(still ? ['-loop', '1', '-framerate', String(FPS)] : motion), '-i', asset.path];
+  const decodeThreads = APPLE_SILICON ? ['-threads', '2'] : [];
+  return [...(still ? ['-loop', '1', '-framerate', String(FPS)] : motion), ...decodeThreads, '-i', asset.path];
 }
 
 function frameFootage(scene, width, height, second = false) {
@@ -631,7 +635,37 @@ function frameFootage(scene, width, height, second = false) {
   ].join(',');
 }
 
-async function renderScene({ project, scene, index, width, height, cwd, ffmpegPath, preview, signal, progress }) {
+function encoderOptions(encoder, preview) {
+  if (encoder === 'videotoolbox') {
+    return [
+      '-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-profile:v', 'high',
+      '-b:v', preview ? '2M' : '8M', '-bf', '0', '-g', '60', '-pix_fmt', 'nv12',
+    ];
+  }
+  return [
+    '-c:v', 'libx264', '-threads', '4', '-preset', preview ? 'ultrafast' : 'veryfast',
+    '-crf', preview ? '25' : '19', '-pix_fmt', 'yuv420p',
+  ];
+}
+
+async function chooseEncoder(ffmpegPath, { width, height, cwd, preview, signal }) {
+  if (!APPLE_SILICON) return 'libx264';
+  const timeout = AbortSignal.timeout(8000);
+  const probeSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  try {
+    await run(ffmpegPath, [
+      '-hide_banner', '-v', 'error', '-nostdin',
+      '-f', 'lavfi', '-i', 'color=s=' + width + 'x' + height + ':r=' + FPS,
+      '-frames:v', '2', ...encoderOptions('videotoolbox', preview), '-f', 'null', '-',
+    ], { cwd, signal: probeSignal, message: 'VideoToolbox could not encode.' });
+    return 'videotoolbox';
+  } catch {
+    abortIfNeeded(signal);
+    return 'libx264';
+  }
+}
+
+async function renderScene({ project, scene, index, width, height, cwd, ffmpegPath, preview, encoder, signal, progress }) {
   const overlayName = 'overlay-' + index + '.ass';
   await fs.writeFile(path.join(cwd, overlayName), makeOverlay(project, scene), 'utf8');
   const finish = SDR_PARAMS + ',ass=' + overlayName;
@@ -664,7 +698,7 @@ async function renderScene({ project, scene, index, width, height, cwd, ffmpegPa
     const shadeInput = scene.secondary ? 2 : 1;
     graph.push('[' + shadeInput + ':v]scale=' + width + ':' + height + ':flags=bilinear,format=yuva420p[shade]',
       '[base][shade]overlay=eof_action=repeat,' + finish + '[out]');
-    filters = ['-filter_complex_threads', '2', '-filter_complex', graph.join(';')];
+    filters = ['-filter_complex_threads', FILTER_THREADS, '-filter_complex', graph.join(';')];
     video = '[out]';
   } else {
     const artFilters = [];
@@ -678,7 +712,7 @@ async function renderScene({ project, scene, index, width, height, cwd, ffmpegPa
     } else {
       input = ['-f', 'lavfi', '-i', 'color=c=0x14151B:s=' + width + 'x' + height + ':r=' + FPS];
     }
-    filters = ['-filter_threads', '2', '-vf', [...artFilters, 'setsar=1', 'format=yuv420p', finish].join(',')];
+    filters = ['-filter_threads', FILTER_THREADS, '-vf', [...artFilters, 'setsar=1', 'format=yuv420p', finish].join(',')];
     video = '0:v:0';
   }
   const segmentName = 'scene-' + index + '.mp4';
@@ -687,8 +721,7 @@ async function renderScene({ project, scene, index, width, height, cwd, ffmpegPa
     '-protocol_whitelist', 'file,pipe',
     ...input,
     ...filters, '-map', video, '-an', '-sn', '-dn', '-frames:v', String(scene.frames),
-    '-c:v', 'libx264', '-threads', '4', '-preset', preview ? 'ultrafast' : 'veryfast',
-    '-crf', preview ? '25' : '19', '-pix_fmt', 'yuv420p', '-video_track_timescale', '30000',
+    ...encoderOptions(encoder, preview), '-video_track_timescale', '30000',
     segmentName
   ], {
     cwd, signal, progress,
@@ -739,17 +772,34 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
     const width = (project.aspect === 'portrait' ? 1080 : 1920) / (preview ? 2 : 1);
     const height = (project.aspect === 'portrait' ? 1920 : 1080) / (preview ? 2 : 1);
     const duration = scenes.reduce((seconds, scene) => seconds + scene.duration, 0);
-    const segments = [];
-    let completed = 0;
-    for (let index = 0; index < scenes.length; index += 1) {
-      const scene = scenes[index];
-      const message = 'Rendering scene ' + (index + 1) + ' of ' + scenes.length;
-      const progress = seconds => report(36 + 60 * (completed + Math.min(seconds, scene.duration)) / duration, message);
-      progress(0);
-      segments.push(await renderScene({
-        project, scene, index, width, height, cwd: temp, ffmpegPath: ffmpeg, preview, signal, progress
-      }));
-      completed += scene.duration;
+    async function renderSegments(encoder) {
+      const segments = [];
+      let completed = 0;
+      for (let index = 0; index < scenes.length; index += 1) {
+        const scene = scenes[index];
+        const message = 'Rendering scene ' + (index + 1) + ' of ' + scenes.length
+          + (encoder === 'videotoolbox' ? ' with VideoToolbox' : '');
+        const progress = seconds => report(36 + 60 * (completed + Math.min(seconds, scene.duration)) / duration, message);
+        progress(0);
+        segments.push(await renderScene({
+          project, scene, index, width, height, cwd: temp, ffmpegPath: ffmpeg, preview, encoder, signal, progress
+        }));
+        completed += scene.duration;
+      }
+      return segments;
+    }
+    let encoder = await chooseEncoder(ffmpeg, { width, height, cwd: temp, preview, signal });
+    let segments;
+    try {
+      segments = await renderSegments(encoder);
+    } catch (error) {
+      abortIfNeeded(signal);
+      if (encoder !== 'videotoolbox') throw error;
+      // All segments must use the same codec parameters for the final stream copy.
+      // Reuse narration and timings while replacing the hardware-encoded segments.
+      encoder = 'libx264';
+      onProgress?.({ percent: previousPercent, message: 'Continuing with software encoding' });
+      segments = await renderSegments(encoder);
     }
     report(97, 'Building the MP4');
     await fs.writeFile(path.join(temp, 'scene-list.txt'), segments.map((segment, index) =>
@@ -774,7 +824,7 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
     }
     report(100, preview ? 'Preview ready' : 'Video exported');
     const sceneTimings = scenes.map(({ start, duration }) => ({ start, duration }));
-    return { outputPath: target, duration, sceneTimings, warnings };
+    return { outputPath: target, duration, sceneTimings, warnings, encoder };
   } finally {
     await fs.rm(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
   }
