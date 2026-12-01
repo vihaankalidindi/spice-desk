@@ -135,6 +135,8 @@ async function generate(payload, signal) {
   const targetSeconds = Math.max(15, Math.min(1800, Math.round(Number(payload.targetSeconds) || 60)));
   const aspect = payload.aspect === 'landscape' ? 'landscape' : 'portrait';
   const previous = payload.previous ? normalizeProject(payload.previous) : undefined;
+  const long = payload.format === 'long' || (payload.format !== 'short' && targetSeconds > 180);
+  const visualLayout = previous?.visualLayout || (long ? 'blur' : 'commentary');
   const excludedSourceIds = Array.isArray(payload.excludedSourceIds)
     ? payload.excludedSourceIds.filter(id => typeof id === 'string').slice(0, 100)
     : [];
@@ -150,15 +152,15 @@ async function generate(payload, signal) {
   const feedback = typeof payload.feedback === 'string' ? payload.feedback.trim().slice(0, 6000) : '';
 
   const draft = await createDraft({
-    prompt, targetSeconds, aspect, previous, feedback, excludedSourceIds, addedSources, addedSourceUrls,
+    prompt, targetSeconds, aspect, visualLayout, previous, feedback, excludedSourceIds, addedSources, addedSourceUrls,
     apiKey: key, model: settings.model, signal, onProgress: notify,
   });
   return normalizeProject({
     ...draft, prompt, targetSeconds, aspect,
     background: previous?.background || 'auto',
     clips: previous?.clips || [],
-    captionStyle: previous?.captionStyle,
-    visualLayout: previous?.visualLayout,
+    captionStyle: previous?.captionStyle || (long ? 'punch' : 'word'),
+    visualLayout,
   });
 }
 
@@ -171,16 +173,16 @@ async function prepareMedia(project, signal) {
 
   const assets = project.assets.map(asset => ({ ...asset, path: '' }));
   const warnings = [];
-  const split = project.visualLayout === 'split';
+  const paired = project.visualLayout === 'split' || project.visualLayout === 'commentary';
   const eligible = project.scenes.filter(scene => scene.visual !== 'title' && (project.background === 'auto' || scene.visual === 'footage'));
   const selected = new Set(eligible.flatMap(scene => [
     authorized.get(scene.clipPath) ? '' : scene.clipId,
-    split && !authorized.get(scene.secondaryClipPath) ? scene.secondaryClipId : '',
+    paired && !authorized.get(scene.secondaryClipPath) ? scene.secondaryClipId : '',
   ]).filter(Boolean));
   const downloads = assets.filter(asset => selected.has(asset.id));
   if (eligible.length && !downloads.length && !clips.length) {
     const additional = assets.filter(asset => !selected.has(asset.id));
-    downloads.push(...additional.slice(0, split ? 3 : 1));
+    downloads.push(...additional.slice(0, paired ? 3 : 1));
   }
 
   let complete = 0;
@@ -205,18 +207,18 @@ async function prepareMedia(project, signal) {
   const readyIds = new Set(readyAssets.map(asset => asset.id));
   const scenes = project.scenes.map((scene, index) => {
     const clipPath = authorized.get(scene.clipPath) || '';
-    const secondaryClipPath = split ? authorized.get(scene.secondaryClipPath) || '' : '';
+    const secondaryClipPath = paired ? authorized.get(scene.secondaryClipPath) || '' : '';
     if (scene.visual !== 'title' && scene.clipPath && !clipPath) {
       warnings.push(`Scene ${index + 1} cannot locate ${path.basename(scene.clipPath)}. Re-import the clip to use it.`);
     }
-    if (split && scene.visual !== 'title' && scene.secondaryClipPath && !secondaryClipPath) {
+    if (paired && scene.visual !== 'title' && scene.secondaryClipPath && !secondaryClipPath) {
       warnings.push(`Scene ${index + 1} cannot locate its second clip. Re-import ${path.basename(scene.secondaryClipPath)} to use it.`);
     }
     const canUseAsset = scene.visual !== 'title' && (project.background === 'auto' || scene.visual === 'footage');
     return {
       ...scene, clipPath, secondaryClipPath,
       clipId: canUseAsset && readyIds.has(scene.clipId) ? scene.clipId : '',
-      secondaryClipId: split && canUseAsset && readyIds.has(scene.secondaryClipId) ? scene.secondaryClipId : '',
+      secondaryClipId: paired && canUseAsset && readyIds.has(scene.secondaryClipId) ? scene.secondaryClipId : '',
     };
   });
   return { project: { ...project, clips, scenes, assets: readyAssets }, warnings };

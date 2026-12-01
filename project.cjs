@@ -2,7 +2,8 @@ const { createHash } = require('node:crypto');
 
 const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const BACKGROUNDS = new Set(['auto', 'title', 'shuffle', 'violet', 'ember', 'ocean', 'custom']);
-const CAPTION_STYLES = new Set(['punch', 'classic', 'off']);
+const CAPTION_STYLES = new Set(['word', 'punch', 'classic', 'off']);
+const VISUAL_LAYOUTS = new Set(['commentary', 'blur', 'split', 'single']);
 const SCENE_VISUALS = new Set(['auto', 'footage', 'title']);
 const DEMO_FOOTAGE = [
   {
@@ -25,7 +26,7 @@ const DEMO_FOOTAGE = [
     licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
     url: 'https://commons.wikimedia.org/wiki/File:Time-lapse_Earth_Flyover_from_NASA_Astronaut_in_Space.webm',
     downloadUrl: 'https://upload.wikimedia.org/wikipedia/commons/2/24/Time-lapse_Earth_Flyover_from_NASA_Astronaut_in_Space.webm',
-    duration: 13,
+    duration: 40,
   },
   ...[
     { id: 'demo-sunset', file: 'sunset.mp4', title: 'Cape Royal sunset' },
@@ -113,7 +114,7 @@ function normalizeProject(value) {
     secondaryClipPath: clips.has(scene.secondaryClipPath) ? scene.secondaryClipPath : '',
     secondaryClipStartSeconds: sceneSeconds(scene.secondaryClipStartSeconds, null, 86400),
     durationSeconds: sceneSeconds(scene.durationSeconds, 0, 1800),
-    framing: scene.framing === 'fit' ? 'fit' : 'fill',
+    framing: scene.framing === 'fit' || (scene.framing !== 'fill' && value.visualLayout === 'blur') ? 'fit' : 'fill',
     visual: SCENE_VISUALS.has(scene.visual) ? scene.visual : 'auto',
   }));
   const topics = list(value.topics, 12).map(topic => typeof topic === 'string'
@@ -132,7 +133,7 @@ function normalizeProject(value) {
     assets,
     background: BACKGROUNDS.has(value.background) ? value.background : 'auto',
     clips: [...clips],
-    visualLayout: value.visualLayout === 'single' ? 'single' : 'split',
+    visualLayout: VISUAL_LAYOUTS.has(value.visualLayout) ? value.visualLayout : 'split',
     captionStyle: CAPTION_STYLES.has(value.captionStyle) ? value.captionStyle : 'punch',
     narration: true,
     warnings: list(value.warnings, 30).map(item => text(item, 550)).filter(Boolean),
@@ -163,11 +164,12 @@ function demoProject() {
   return normalizeProject({
     title: 'Why the sky turns blue',
     prompt: 'Make a short, curious explainer about the science behind a blue sky and a red sunset.',
-    description: 'A two-panel documentary cut using footage of Earth from orbit and a Grand Canyon sunset.',
+    description: 'A short explainer with moving footage of Earth from orbit and a Grand Canyon sunset.',
     targetSeconds: 45,
     aspect: 'portrait',
     background: 'auto',
-    visualLayout: 'split',
+    visualLayout: 'commentary',
+    captionStyle: 'word',
     assets: DEMO_FOOTAGE,
     scenes: [
       {
@@ -185,9 +187,8 @@ function demoProject() {
         overlay: 'Shorter wavelengths scatter more strongly.',
         narration: 'When sunlight enters the atmosphere, molecules in the air scatter its shorter, blue wavelengths more strongly. That scattered blue light reaches you from across the sky.',
         clipId: 'demo-orbit',
-        clipStartSeconds: 3,
-        secondaryClipId: 'demo-daylight',
-        secondaryClipStartSeconds: 2,
+        clipStartSeconds: 18,
+        secondaryClipId: 'demo-orbit',
         sourceIds: ['nasa-blue-sky'],
       },
       {
@@ -196,8 +197,7 @@ function demoProject() {
         narration: 'Now watch the sun dip below the canyon rim. The low angle sends its light through a longer stretch of air before it reaches you.',
         clipId: 'demo-sunset',
         clipStartSeconds: 0,
-        secondaryClipId: 'demo-twilight',
-        secondaryClipStartSeconds: 0,
+        secondaryClipId: 'demo-orbit',
         sourceIds: ['nasa-blue-sky'],
       },
       {
@@ -207,7 +207,6 @@ function demoProject() {
         clipId: 'demo-twilight',
         clipStartSeconds: 3,
         secondaryClipId: 'demo-orbit',
-        secondaryClipStartSeconds: 5,
         sourceIds: ['nasa-blue-sky'],
       },
     ],

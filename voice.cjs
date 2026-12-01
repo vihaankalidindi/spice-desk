@@ -13,7 +13,7 @@ const modelFiles = {
 };
 
 const voiceLabel = 'Local AI voice (English)';
-const engineSignature = 'supertonic-3-int8-2026-05-11-voice-6-v2';
+const engineSignature = 'supertonic-3-int8-2026-05-11-voice-6-v3';
 const sentenceSegmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
 const joinsNextWord = /^(?:a|an|the|and|or|of|for|in|on|into|at|to|by|from|with|across|between|about|as|that|than)$/iu;
 
@@ -100,13 +100,18 @@ function createVoiceEngine({ resourcesPath, cachePath }) {
   const packagePath = join(voiceRoot, 'node_modules', 'sherpa-onnx-node');
   const nativePath = join(voiceRoot, 'node_modules', `sherpa-onnx-${platform}-${process.arch}`, 'sherpa-onnx.node');
   const modelPath = join(voiceRoot, 'model');
+  const alignmentPath = join(voiceRoot, 'alignment');
+  const lexicon = join(alignmentPath, 'lexicon.txt');
   const supertonic = Object.fromEntries(Object.entries(modelFiles).map(([key, file]) => [key, join(modelPath, file)]));
   let initialization;
+  let alignerInitialization;
   let queue = Promise.resolve();
 
   function status() {
     const available = [packagePath, nativePath, ...Object.values(supertonic)].every(existsSync);
-    return { available, label: voiceLabel, error: available ? null : 'The local AI voice files are missing. Reinstall the complete app package.' };
+    const wordTimingAvailable = available && [lexicon, ...['meta.json', 'final.alimdl', 'tree', 'lda.mat', 'phones.txt']
+      .map(file => join(alignmentPath, file))].every(existsSync);
+    return { available, wordTimingAvailable, label: voiceLabel, error: available ? null : 'The local AI voice files are missing. Reinstall the complete app package.' };
   }
 
   async function initialize() {
@@ -120,8 +125,8 @@ function createVoiceEngine({ resourcesPath, cachePath }) {
       });
       const generationConfig = new sherpa.GenerationConfig({
         sid: 6,
-        speed: 0.92,
-        numSteps: 8,
+        speed: 1.04,
+        numSteps: 12,
         extra: { lang: 'en' },
       });
       return { tts, generationConfig };
@@ -170,7 +175,36 @@ function createVoiceEngine({ resourcesPath, cachePath }) {
     return result;
   }
 
-  return { status, synthesize };
+  async function align({ words, pcm, rate, signal }) {
+    signal?.throwIfAborted();
+    if (!status().wordTimingAvailable || !words.length) return null;
+    try {
+      const sherpa = require(packagePath);
+      alignerInitialization ??= sherpa.ForcedAligner.createAsync({ modelDir: alignmentPath, lexicon });
+      const aligner = await alignerInitialization;
+      signal?.throwIfAborted();
+      const samples = new Float32Array(pcm.length / 2);
+      for (let index = 0; index < samples.length; index += 1) {
+        samples[index] = pcm.readInt16LE(index * 2) / 32768;
+      }
+      const stream = aligner.createStream();
+      stream.acceptWaveform({ samples, sampleRate: rate });
+      const script = words.map(word => word.normalize('NFKC').toLowerCase()
+        .replace(/[’‘]/gu, "'").replace(/[^\p{L}\p{N}']/gu, '')).join(' ');
+      const result = await aligner.computeAsync(stream, script);
+      signal?.throwIfAborted();
+      const intervals = result.tiers.find(tier => tier.name === 'words')?.intervals.filter(word => word.text);
+      const duration = samples.length / rate;
+      const valid = intervals?.length === words.length && intervals.every(({ start, end }, index) =>
+        start >= 0 && end > start && end <= duration + 0.03 && (index === 0 || start >= intervals[index - 1].end - 0.001));
+      return valid ? intervals : null;
+    } catch {
+      signal?.throwIfAborted();
+      return null;
+    }
+  }
+
+  return { status, synthesize, align };
 }
 
 module.exports = { createVoiceEngine, splitCaptionPhrases };

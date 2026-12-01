@@ -118,6 +118,8 @@ function chosenFootage(clipPath, clipId, assets, index, ordinal) {
 }
 
 async function assignFootage(project, outputPath, indexOffset) {
+  const inset = project.visualLayout === 'commentary';
+  const paired = inset || !['single', 'blur'].includes(project.visualLayout);
   const assetById = new Map((project.assets || []).map(asset => [String(asset.id), asset]));
   const assets = [];
   for (const asset of assetById.values()) {
@@ -145,7 +147,7 @@ async function assignFootage(project, outputPath, indexOffset) {
     const candidates = project.background === 'custom' && scene.visual !== 'footage' ? orderedImports : ordered;
     if (scene.visual !== 'title') {
       asset = chosenFootage(scene.clipPath, scene.clipId, assets, index, 'primary');
-      if (project.visualLayout !== 'single') {
+      if (paired) {
         secondary = chosenFootage(scene.secondaryClipPath, scene.secondaryClipId, assets, index, 'second');
       }
       if (!asset && (['custom', 'auto', 'shuffle'].includes(project.background) || scene.visual === 'footage') && candidates.length) {
@@ -153,11 +155,12 @@ async function assignFootage(project, outputPath, indexOffset) {
         const primaryPool = alternatives.length ? alternatives : candidates;
         asset = primaryPool[index % primaryPool.length];
       }
-      if (project.visualLayout !== 'single') {
+      if (paired) {
         if (!asset && secondary) asset = secondary;
         if (asset && !secondary) {
           const alternatives = candidates.filter(candidate => !samePath(candidate.path, asset.path));
-          secondary = alternatives.length ? alternatives[index % alternatives.length] : asset;
+          if (inset) secondary = alternatives[0];
+          else secondary = alternatives.length ? alternatives[index % alternatives.length] : asset;
         }
       }
       if (!asset && scene.visual !== 'footage') {
@@ -185,7 +188,7 @@ async function confirmFootage(scenes, ffprobePath, cwd, signal) {
     if (!ffprobePath) continue;
     const result = await run(ffprobePath, [
       '-v', 'error', '-protocol_whitelist', 'file,pipe',
-      '-select_streams', 'v:0', '-show_entries', 'stream=codec_type,duration:format=duration',
+      '-select_streams', 'v:0', '-show_entries', 'stream=codec_type,duration,avg_frame_rate:format=duration',
       '-of', 'json', asset.path
     ], {
       cwd,
@@ -197,6 +200,8 @@ async function confirmFootage(scenes, ffprobePath, cwd, signal) {
       throw new Error(path.basename(asset.path) + ' has no video stream. Choose a different background clip.');
     }
     checked.set(asset.path, Number(streams[0].duration) || Number(format?.duration) || Number(asset.duration) || 0);
+    const [numerator, denominator] = (streams[0].avg_frame_rate || '0/1').split('/').map(Number);
+    asset.frameRate = denominator ? numerator / denominator : 0;
   }
   return checked;
 }
@@ -251,7 +256,7 @@ function trimPhrase(pcm, rate, text) {
   if (start < 0) return pcm;
   const sentenceEnd = /[.!?…][”’"')\]]*$/u.test(text);
   const punctuationEnd = /[,;:–—][”’"')\]]*$/u.test(text);
-  const pause = sentenceEnd ? 0.19 : punctuationEnd ? 0.12 : 0.07;
+  const pause = sentenceEnd ? 0.16 : punctuationEnd ? 0.1 : 0.055;
   return pcm.subarray(
     Math.max(0, start - Math.round(rate * 0.05) * 2),
     Math.min(pcm.length, end + Math.round(rate * pause) * 2)
@@ -284,14 +289,40 @@ async function appendBuffer(file, buffer) {
   }
 }
 
-async function makeTimeline(project, scenes, voiceEngine, cwd, signal, report) {
-  const portrait = project.aspect === 'portrait';
-  const phrases = scenes.map(scene => splitCaptionPhrases(
-    String(scene.narration || ''),
-    portrait ? { maxCharacters: 32, maxWords: 6 } : undefined
-  ));
-  const count = phrases.reduce((sum, group) => sum + group.length, 0);
+function spokenWords(text) {
+  return text.split(/\s+/u).filter(word => /[\p{L}\p{N}]/u.test(word));
+}
+
+function captionCues(text, words, start, duration, timings, { portrait, wordStyle }) {
+  if (wordStyle && timings) {
+    return timings.map(({ start: from, end }, index) => ({
+      text: words[index].replace(/[.,!?;:…]+$/u, ''),
+      start: start + from,
+      end: start + Math.min(timings[index + 1]?.start ?? duration, end + 0.06, duration),
+      word: true,
+    }));
+  }
+  const phrases = splitCaptionPhrases(text, portrait ? { maxCharacters: 32, maxWords: 6 } : undefined);
+  let consumed = 0;
+  return phrases.map(phrase => {
+    const first = consumed;
+    consumed += spokenWords(phrase).length;
+    return {
+      text: phrase,
+      start: start + (timings?.[first]?.start ?? duration * first / words.length),
+      end: start + Math.min(duration, timings?.[consumed]?.start ?? duration * consumed / words.length,
+        (timings?.[consumed - 1]?.end ?? duration) + 0.07),
+    };
+  });
+}
+
+async function makeTimeline(project, scenes, fps, voiceEngine, cwd, signal, report) {
+  const groups = scenes.map(scene => splitCaptionPhrases(scene.narration, { maxCharacters: 210, maxWords: 34 }));
+  const count = groups.reduce((sum, group) => sum + group.length, 0);
   const narrated = project.narration !== false && count > 0;
+  const captionOptions = { portrait: project.aspect === 'portrait', wordStyle: project.captionStyle === 'word' };
+  const captionsEnabled = project.captionStyle !== 'off';
+  const inset = project.visualLayout === 'commentary';
   if (narrated && !voiceEngine) throw new Error('Local narration is unavailable. Check the voice model in Settings.');
   const synthesize = async text => {
     const { path: speechPath } = await voiceEngine.synthesize({ text, signal });
@@ -299,45 +330,51 @@ async function makeTimeline(project, scenes, voiceEngine, cwd, signal, report) {
     const { pcm, rate } = wavSamples(await fs.readFile(speechPath));
     return { pcm: trimPhrase(pcm, rate, text), rate };
   };
-  const firstPhrase = narrated ? await synthesize(phrases.find(group => group.length)[0]) : null;
+  const firstPhrase = narrated ? await synthesize(groups.find(group => group.length)[0]) : null;
   const sampleRate = firstPhrase?.rate || SILENT_TIMELINE_RATE;
   const out = narrated ? await fs.open(path.join(cwd, 'narration.wav'), 'w') : null;
   let writtenSamples = 0;
   let writtenFrames = 0;
   let processed = 0;
+  let unaligned = 0;
   try {
     if (out) await appendBuffer(out, wavHeader(0, sampleRate));
     for (let index = 0; index < scenes.length; index += 1) {
       const scene = scenes[index];
       scene.cues = [];
-      let localSamples = phrases[index].length ? Math.round(LEAD_SECONDS * sampleRate) : 0;
+      let localSamples = groups[index].length ? Math.round((inset ? 0.07 : LEAD_SECONDS) * sampleRate) : 0;
       if (out) await appendBuffer(out, Buffer.alloc(localSamples * 2));
-      for (const text of phrases[index]) {
+      for (const text of groups[index]) {
         abortIfNeeded(signal);
         const start = localSamples / sampleRate;
-        if (out) {
-          const { pcm, rate } = processed === 0 ? firstPhrase : await synthesize(text);
-          if (rate !== sampleRate) throw new Error('The narration engine changed sample rates between phrases.');
-          await appendBuffer(out, pcm);
-          localSamples += pcm.length / 2;
+        const words = spokenWords(text);
+        const speech = out ? (processed === 0 ? firstPhrase : await synthesize(text)) : null;
+        if (speech) {
+          if (speech.rate !== sampleRate) throw new Error('The narration engine changed sample rates between sentences.');
+          await appendBuffer(out, speech.pcm);
+          localSamples += speech.pcm.length / 2;
         } else {
           localSamples += Math.round(Math.max(0.8, Array.from(text).length / 14) * sampleRate);
         }
-        scene.cues.push({ text, start, end: localSamples / sampleRate });
+        if (captionsEnabled) {
+          const timings = speech ? await voiceEngine.align?.({ words, ...speech, signal }) : null;
+          if (speech && !timings) unaligned += 1;
+          scene.cues.push(...captionCues(text, words, start, localSamples / sampleRate - start, timings, captionOptions));
+        }
         processed += 1;
         report(3 + 32 * processed / count, out
-          ? 'Synthesizing narration · ' + processed + ' of ' + count + ' phrases'
+          ? 'Preparing narration · ' + processed + ' of ' + count
           : 'Timing the captions');
       }
       const audibleSeconds = localSamples / sampleRate;
-      const minDuration = scene.cues.length ? audibleSeconds + TAIL_SECONDS : 0;
+      const minDuration = groups[index].length ? audibleSeconds + (inset ? 0.09 : TAIL_SECONDS) : 0;
       const requestedDuration = Number.isFinite(scene.durationSeconds) ? Math.max(0, scene.durationSeconds) : 0;
-      scene.frames = Math.max(1, Math.ceil((Math.max(requestedDuration, minDuration) || 3) * FPS - 1e-8));
-      scene.start = writtenFrames / FPS;
-      scene.duration = scene.frames / FPS;
-      scene.narrationExtended = requestedDuration > 0 && minDuration > requestedDuration + 1 / FPS;
+      scene.frames = Math.max(1, Math.ceil((Math.max(requestedDuration, minDuration) || 3) * fps - 1e-8));
+      scene.start = writtenFrames / fps;
+      scene.duration = scene.frames / fps;
+      scene.narrationExtended = requestedDuration > 0 && minDuration > requestedDuration + 1 / fps;
       writtenFrames += scene.frames;
-      const sceneSamples = Math.round(writtenFrames * sampleRate / FPS) - writtenSamples;
+      const sceneSamples = Math.round(writtenFrames * sampleRate / fps) - writtenSamples;
       if (out) await appendBuffer(out, Buffer.alloc((sceneSamples - localSamples) * 2));
       writtenSamples += sceneSamples;
     }
@@ -345,7 +382,7 @@ async function makeTimeline(project, scenes, voiceEngine, cwd, signal, report) {
   } finally {
     await out?.close();
   }
-  return narrated;
+  return { narrated, unaligned };
 }
 
 function artImage(theme, portrait) {
@@ -470,11 +507,21 @@ function footageShade(portrait, split = false) {
   return Buffer.concat([Buffer.from(header), pixels]);
 }
 
+function insetFrame(portrait, width, height) {
+  const even = value => Math.round(value / 2) * 2;
+  const w = even(width * (portrait ? 0.75 : 0.62));
+  const h = even(portrait ? w * 0.75 : height * 0.66);
+  return { w, h, x: even((width - w) / 2), y: even(height * 0.073) };
+}
+
 function makeOverlay(project, scene) {
   const portrait = project.aspect === 'portrait';
   const [width, height] = portrait ? [1080, 1920] : [1920, 1080];
   const footage = Boolean(scene.asset);
-  const split = Boolean(scene.secondary);
+  const inset = project.visualLayout === 'commentary' && Boolean(scene.secondary);
+  const blur = project.visualLayout === 'blur' && footage;
+  const split = Boolean(scene.secondary) && !inset;
+  const frame = inset ? insetFrame(portrait, width, height) : null;
   const events = [];
   const dialogue = (layer, style, content, start = 0, end = scene.duration) => {
     events.push('Dialogue: ' + [layer, assTime(start), assTime(end), style, '', 0, 0, 0, '', content].join(','));
@@ -496,7 +543,8 @@ function makeOverlay(project, scene) {
   };
   const x = portrait ? 74 : footage ? 96 : 150;
   const textWidth = portrait ? 920 : split ? 980 : footage ? 1050 : 1490;
-  const headline = scene.heading || (!footage && !scene.overlay ? project.title : '');
+  const compact = inset || blur;
+  const headline = compact ? '' : scene.heading || (!footage && !scene.overlay ? project.title : '');
   const textLength = String(headline || '').length + String(scene.overlay || '').length;
   const copyEnd = footage ? Math.min(scene.duration, Math.max(3.2, textLength / 15 + 1.5)) : scene.duration;
   const copyFade = footage && copyEnd > 1 ? '\\fad(140,240)' : '';
@@ -509,18 +557,25 @@ function makeOverlay(project, scene) {
     label('Context', x, headingY - (portrait ? 104 : 92), contextSize,
       wrapText(project.title.toUpperCase(), contextSize, textWidth * 1.06, 1), intro);
   }
-  if (!split && (headline || scene.overlay)) rounded(x, headingY - 35, portrait ? 75 : 85, 6, 3, ACCENT, '00', intro);
+  if (!compact && !split && (headline || scene.overlay)) rounded(x, headingY - 35, portrait ? 75 : 85, 6, 3, ACCENT, '00', intro);
   label('Heading', x, headingY, heading.size, heading.lines, intro);
 
   const detailY = headingY + (heading.lines.length ? Math.ceil(heading.size * 1.14 * heading.lines.length) + (portrait ? 25 : 19) : 0);
   const copyBottom = split ? (portrait ? 690 : 500) : portrait ? (footage ? 1110 : 1290) : (footage ? 865 : 840);
   const detail = fitText(scene.overlay, textWidth, size => Math.max(1, Math.floor((copyBottom - detailY - 39) / (size * 1.14))),
     split ? 37 : portrait ? 46 : 42, portrait ? 29 : 27);
-  label('Detail', x, detailY, detail.size, detail.lines, intro);
+  if (compact) {
+    const labelSize = portrait ? 30 : 28;
+    const copyY = frame ? frame.y - 29 : portrait ? 145 : 95;
+    label('Compact', width / 2, copyY, labelSize, wrapText(scene.overlay, labelSize, width * 0.82, 1),
+      { align: 2, end: Math.min(scene.duration, Math.max(2.2, (scene.overlay || '').length / 16)) });
+  } else {
+    label('Detail', x, detailY, detail.size, detail.lines, intro);
+  }
 
   const sourceIds = new Set((scene.sourceIds || []).map(String));
   const sources = (project.sources || []).filter(source => sourceIds.has(String(source.id)));
-  if (sources.length) {
+  if (!compact && sources.length) {
     const sourceLine = (sources.length === 1 ? 'Source  /  ' : 'Sources  /  ') +
       sources.map(source => source.title || source.url).join('  ·  ');
     const sourceY = detailY + Math.ceil(detail.size * 1.15 * detail.lines.length) + (detail.lines.length ? 28 : 3);
@@ -532,7 +587,10 @@ function makeOverlay(project, scene) {
     const line = [asset.author, asset.title, asset.license].filter(Boolean).join('  ·  ');
     label('Credit', x, y, size, wrapText(line, size, maxWidth, maxLines));
   };
-  if (split) {
+  if (inset) {
+    clipCredit(scene.asset, frame.x + 12, frame.y + frame.h - 45, frame.w - 24, 20, 1);
+    if (!scene.sameSource) clipCredit(scene.secondary, x, portrait ? 1641 : 1001, width - 2 * x, 21, 1);
+  } else if (split) {
     const position = width * 0.60;
     clipCredit(scene.asset, portrait ? 74 : 96, portrait ? 1074 : 1001, portrait ? 930 : position - 150, 21, 2);
     if (!scene.sameSource) {
@@ -547,11 +605,16 @@ function makeOverlay(project, scene) {
   if (captionStyle !== 'off') {
     const punch = captionStyle !== 'classic';
     const size = punch ? portrait ? 65 : 64 : portrait ? 51 : 49;
-    const captionY = portrait ? 1537 : 961;
+    const captionY = frame ? frame.y + frame.h + (portrait ? 126 : 123) : portrait ? 1537 : 961;
     const maxWidth = portrait ? 880 : 1370;
     for (const cue of scene.cues) {
-      const lines = wrapText(cue.text, size, maxWidth);
       const timing = { start: cue.start, end: cue.end };
+      if (cue.word) {
+        const word = fitText(cue.text.toUpperCase(), maxWidth, () => 1, portrait ? 90 : 73, portrait ? 57 : 47);
+        label('Word', width / 2, captionY, word.size, word.lines, { ...timing, layer: 4, align: 2 });
+        continue;
+      }
+      const lines = wrapText(cue.text, size, maxWidth);
       if (punch && lines.length) {
         const boxWidth = Math.round(Math.max(...lines.map(line => glyphWidth(line, size))) * 0.94) + 50;
         const boxHeight = Math.round(size * 1.06 * lines.length) + 22;
@@ -562,8 +625,8 @@ function makeOverlay(project, scene) {
     }
   }
 
-  const style = (name, color, bold, { outline = 0, shadow = 0, spacing = 0 } = {}) =>
-    'Style: ' + [name, FONT, 36, color, color, '&H780F0D10', '&H640E0B0F', bold, 0, 0, 0,
+  const style = (name, color, bold, { outline = 0, shadow = 0, spacing = 0, outlineColor = '&H780F0D10' } = {}) =>
+    'Style: ' + [name, FONT, 36, color, color, outlineColor, '&H640E0B0F', bold, 0, 0, 0,
       100, 100, spacing, 0, 1, outline, shadow, 7, 0, 0, 0, 1].join(',');
   return [
     '[Script Info]',
@@ -582,6 +645,8 @@ function makeOverlay(project, scene) {
     style('Detail', '&H00EBE7EA', 0, { outline: footage ? 1.1 : 0, shadow: footage ? 1 : 0 }),
     style('Source', '&H00' + ACCENT, -1, { outline: footage ? 1 : 0, shadow: footage ? 1 : 0 }),
     style('Credit', '&H00D9D2DA', 0, { outline: 1, shadow: 1 }),
+    style('Compact', '&H00FFFFFF', -1, { outline: 2.5, shadow: 1 }),
+    style('Word', '&H00FFFFFF', -1, { outline: 6.5, shadow: 1.5, outlineColor: '&H00110F11' }),
     style('Punch', '&H00FFFFFF', -1),
     style('Classic', '&H00FFFFFF', -1, { outline: 3.4, shadow: 2 }),
     '',
@@ -611,19 +676,19 @@ function clipOffset(scene, clipLength, warnings, second = false) {
   return availableStart * (0.10 + (hash(scene.visualSeed + (second ? ':second-start' : ':start')) % 1000) / 1000 * 0.80);
 }
 
-function footageInput(asset, offset) {
+function footageInput(asset, offset, fps) {
   const still = /\.(?:png|jpe?g|bmp|webp)$/i.test(asset.path);
   const motion = ['-stream_loop', '-1', ...(offset > 0 ? ['-ss', offset.toFixed(4)] : [])];
   const decodeThreads = APPLE_SILICON ? ['-threads', '2'] : [];
-  return [...(still ? ['-loop', '1', '-framerate', String(FPS)] : motion), ...decodeThreads, '-i', asset.path];
+  return [...(still ? ['-loop', '1', '-framerate', String(fps)] : motion), ...decodeThreads, '-i', asset.path];
 }
 
-function frameFootage(scene, width, height, second = false) {
-  const alternateCrop = second && scene.sameSource;
-  const fit = scene.framing === 'fit' && !alternateCrop;
+function frameFootage(scene, width, height, fps, { second = false, center = false, fill = false } = {}) {
+  const alternateCrop = second && scene.sameSource && !center;
+  const fit = scene.framing === 'fit' && !alternateCrop && !fill;
   const seed = second ? scene.visualSeed + ':second' : scene.visualSeed;
-  const x = alternateCrop ? '0.73' : (0.43 + (hash(seed + ':x') % 100) / 100 * 0.14).toFixed(4);
-  const y = alternateCrop ? '0.31' : (0.46 + (hash(seed + ':y') % 100) / 100 * 0.10).toFixed(4);
+  const x = center ? '0.5' : alternateCrop ? '0.73' : (0.43 + (hash(seed + ':x') % 100) / 100 * 0.14).toFixed(4);
+  const y = center ? '0.5' : alternateCrop ? '0.31' : (0.46 + (hash(seed + ':y') % 100) / 100 * 0.10).toFixed(4);
   const scaleW = alternateCrop ? Math.ceil(width * 0.66) * 2 : width;
   const scaleH = alternateCrop ? Math.ceil(height * 0.66) * 2 : height;
   return [
@@ -631,15 +696,15 @@ function frameFootage(scene, width, height, second = false) {
       ':force_divisible_by=2:flags=bicubic:out_color_matrix=bt709:out_range=tv',
     fit ? 'pad=' + width + ':' + height + ':(ow-iw)/2:(oh-ih)/2:color=0x14151B'
       : 'crop=' + width + ':' + height + ':(iw-ow)*' + x + ':(ih-oh)*' + y,
-    'fps=' + FPS, 'setsar=1', 'setpts=PTS-STARTPTS', 'format=yuv420p'
+    'fps=' + fps, 'setsar=1', 'setpts=PTS-STARTPTS', 'format=yuv420p'
   ].join(',');
 }
 
-function encoderOptions(encoder, preview) {
+function encoderOptions(encoder, preview, fps) {
   if (encoder === 'videotoolbox') {
     return [
       '-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-profile:v', 'high',
-      '-b:v', preview ? '2M' : '8M', '-bf', '0', '-g', '60', '-pix_fmt', 'nv12',
+      '-b:v', preview ? '2M' : fps > 30 ? '12M' : '8M', '-bf', '0', '-g', String(fps * 2), '-pix_fmt', 'nv12',
     ];
   }
   return [
@@ -648,15 +713,15 @@ function encoderOptions(encoder, preview) {
   ];
 }
 
-async function chooseEncoder(ffmpegPath, { width, height, cwd, preview, signal }) {
+async function chooseEncoder(ffmpegPath, { width, height, fps, cwd, preview, signal }) {
   if (!APPLE_SILICON) return 'libx264';
   const timeout = AbortSignal.timeout(8000);
   const probeSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   try {
     await run(ffmpegPath, [
       '-hide_banner', '-v', 'error', '-nostdin',
-      '-f', 'lavfi', '-i', 'color=s=' + width + 'x' + height + ':r=' + FPS,
-      '-frames:v', '2', ...encoderOptions('videotoolbox', preview), '-f', 'null', '-',
+      '-f', 'lavfi', '-i', 'color=s=' + width + 'x' + height + ':r=' + fps,
+      '-frames:v', '2', ...encoderOptions('videotoolbox', preview, fps), '-f', 'null', '-',
     ], { cwd, signal: probeSignal, message: 'VideoToolbox could not encode.' });
     return 'videotoolbox';
   } catch {
@@ -665,7 +730,7 @@ async function chooseEncoder(ffmpegPath, { width, height, cwd, preview, signal }
   }
 }
 
-async function renderScene({ project, scene, index, width, height, cwd, ffmpegPath, preview, encoder, signal, progress }) {
+async function renderScene({ project, scene, index, width, height, fps, cwd, ffmpegPath, preview, encoder, signal, progress }) {
   const overlayName = 'overlay-' + index + '.ass';
   await fs.writeFile(path.join(cwd, overlayName), makeOverlay(project, scene), 'utf8');
   const finish = SDR_PARAMS + ',ass=' + overlayName;
@@ -673,18 +738,46 @@ async function renderScene({ project, scene, index, width, height, cwd, ffmpegPa
   let filters;
   let video;
   if (scene.asset) {
-    input = footageInput(scene.asset, scene.offset);
+    input = footageInput(scene.asset, scene.offset, fps);
+    const inset = project.visualLayout === 'commentary' && scene.secondary;
+    const blurred = project.visualLayout === 'blur';
+    const portrait = project.aspect === 'portrait';
     let graph;
-    if (scene.secondary) {
-      const portrait = project.aspect === 'portrait';
+    if (inset) {
+      const frame = insetFrame(portrait, width, height);
+      input.push(...footageInput(scene.secondary, scene.secondaryOffset, fps));
+      graph = [
+        '[0:v:0]' + frameFootage(scene, frame.w, frame.h, fps, { center: true }) + '[inset]',
+        '[1:v:0]' + frameFootage(scene, width, height, fps, { center: true, fill: true }) +
+          ',eq=brightness=-0.055:saturation=0.9[background]',
+        '[background][inset]overlay=x=' + frame.x + ':y=' + frame.y + ':shortest=1,' + finish + '[out]',
+      ];
+    } else if (blurred) {
+      const smallW = Math.ceil(width / 8) * 2;
+      const smallH = Math.ceil(height / 8) * 2;
+      const sharpW = Math.round(width * 0.45) * 2;
+      const sharpH = Math.round(height * 0.45) * 2;
+      const sharp = scene.framing === 'fill'
+        ? frameFootage(scene, sharpW, sharpH, fps, { center: true, fill: true })
+        : 'scale=' + sharpW + ':' + sharpH + ':force_original_aspect_ratio=decrease:force_divisible_by=2' +
+          ':flags=bicubic:out_color_matrix=bt709:out_range=tv,fps=' + fps + ',setsar=1,setpts=PTS-STARTPTS,format=yuv420p';
+      graph = [
+        '[0:v:0]split=2[sharpInput][blurInput]',
+        '[sharpInput]' + sharp + '[sharp]',
+        '[blurInput]' + frameFootage(scene, smallW, smallH, fps, { center: true, fill: true }) +
+          ',gblur=sigma=' + (preview ? 5 : 10) + ',scale=' + width + ':' + height +
+          ':flags=bilinear,eq=brightness=-0.045:saturation=0.87[extension]',
+        '[extension][sharp]overlay=x=(W-w)/2:y=(H-h)/2:shortest=1,' + finish + '[out]',
+      ];
+    } else if (scene.secondary) {
       const seam = Math.floor((portrait ? height : width) * 0.30) * 2;
       const line = preview ? 2 : 4;
       const divider = portrait
         ? 'drawbox=x=0:y=' + (seam - line / 2) + ':w=iw:h=' + line
         : 'drawbox=x=' + (seam - line / 2) + ':y=0:w=' + line + ':h=ih';
-      const primaryFilter = frameFootage(scene, portrait ? width : seam, portrait ? seam : height);
-      const secondaryFilter = frameFootage(scene, portrait ? width : width - seam, portrait ? height - seam : height, true);
-      input.push(...footageInput(scene.secondary, scene.secondaryOffset), '-i', 'shade-split.pam');
+      const primaryFilter = frameFootage(scene, portrait ? width : seam, portrait ? seam : height, fps);
+      const secondaryFilter = frameFootage(scene, portrait ? width : width - seam, portrait ? height - seam : height, fps, { second: true });
+      input.push(...footageInput(scene.secondary, scene.secondaryOffset, fps), '-i', 'shade-split.pam');
       graph = [
         '[0:v:0]' + primaryFilter + '[primary]',
         '[1:v:0]' + secondaryFilter + '[secondary]',
@@ -693,11 +786,13 @@ async function renderScene({ project, scene, index, width, height, cwd, ffmpegPa
       ];
     } else {
       input.push('-i', 'shade.pam');
-      graph = ['[0:v:0]' + frameFootage(scene, width, height) + '[base]'];
+      graph = ['[0:v:0]' + frameFootage(scene, width, height, fps) + '[base]'];
     }
-    const shadeInput = scene.secondary ? 2 : 1;
-    graph.push('[' + shadeInput + ':v]scale=' + width + ':' + height + ':flags=bilinear,format=yuva420p[shade]',
-      '[base][shade]overlay=eof_action=repeat,' + finish + '[out]');
+    if (!inset && !blurred) {
+      const shadeInput = scene.secondary ? 2 : 1;
+      graph.push('[' + shadeInput + ':v]scale=' + width + ':' + height + ':flags=bilinear,format=yuva420p[shade]',
+        '[base][shade]overlay=eof_action=repeat,' + finish + '[out]');
+    }
     filters = ['-filter_complex_threads', FILTER_THREADS, '-filter_complex', graph.join(';')];
     video = '[out]';
   } else {
@@ -708,9 +803,9 @@ async function renderScene({ project, scene, index, width, height, cwd, ffmpegPa
       artFilters.push("zoompan=z='1.11+0.035*sin(on/94+" + phase + ")':" +
         "x='iw/2-iw/zoom/2+iw*0.016*cos(on/117+" + phase + ")':" +
         "y='ih/2-ih/zoom/2+ih*0.024*sin(on/108+" + phase + ")':" +
-        'd=' + scene.frames + ':s=' + width + 'x' + height + ':fps=' + FPS);
+        'd=' + scene.frames + ':s=' + width + 'x' + height + ':fps=' + fps);
     } else {
-      input = ['-f', 'lavfi', '-i', 'color=c=0x14151B:s=' + width + 'x' + height + ':r=' + FPS];
+      input = ['-f', 'lavfi', '-i', 'color=c=0x14151B:s=' + width + 'x' + height + ':r=' + fps];
     }
     filters = ['-filter_threads', FILTER_THREADS, '-vf', [...artFilters, 'setsar=1', 'format=yuv420p', finish].join(',')];
     video = '0:v:0';
@@ -721,7 +816,7 @@ async function renderScene({ project, scene, index, width, height, cwd, ffmpegPa
     '-protocol_whitelist', 'file,pipe',
     ...input,
     ...filters, '-map', video, '-an', '-sn', '-dn', '-frames:v', String(scene.frames),
-    ...encoderOptions(encoder, preview), '-video_track_timescale', '30000',
+    ...encoderOptions(encoder, preview, fps), '-video_track_timescale', '30000',
     segmentName
   ], {
     cwd, signal, progress,
@@ -750,10 +845,14 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
   try {
     const scenes = await assignFootage(project, target, sceneIndexOffset);
     const clipLengths = await confirmFootage(scenes, ffprobePath, temp, signal);
-    if (scenes.some(scene => scene.asset && !scene.secondary)) {
+    const inset = project.visualLayout === 'commentary';
+    const blur = project.visualLayout === 'blur';
+    const highFrameRate = inset && scenes.some(scene => (scene.secondary?.frameRate || 0) >= 49 || (scene.asset?.frameRate || 0) >= 49);
+    const fps = highFrameRate ? 60 : FPS;
+    if (!blur && scenes.some(scene => scene.asset && !scene.secondary)) {
       await fs.writeFile(path.join(temp, 'shade.pam'), footageShade(project.aspect === 'portrait'));
     }
-    if (scenes.some(scene => scene.secondary)) {
+    if (!inset && scenes.some(scene => scene.secondary)) {
       await fs.writeFile(path.join(temp, 'shade-split.pam'), footageShade(project.aspect === 'portrait', true));
     }
     for (const theme of new Set(scenes.map(scene => scene.theme).filter(Boolean))) {
@@ -761,13 +860,23 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
     }
     abortIfNeeded(signal);
     report(2, 'Preparing narration and captions');
-    const narrated = await makeTimeline(project, scenes, voiceEngine, temp, signal, report);
+    const { narrated, unaligned } = await makeTimeline(project, scenes, fps, voiceEngine, temp, signal, report);
     const warnings = [];
+    if (unaligned) warnings.push('Caption timing was estimated for ' + unaligned +
+      (unaligned === 1 ? ' line.' : ' lines.') + ' Review those captions against the narration.');
+    let previous;
     for (const scene of scenes) {
       if (scene.asset) scene.offset = clipOffset(scene, clipLengths.get(scene.asset.path), warnings);
       else if (scene.visual === 'footage') warnings.push('Scene ' + (scene.index + 1) + ' uses a title because footage is unavailable.');
-      if (scene.secondary) scene.secondaryOffset = clipOffset(scene, clipLengths.get(scene.secondary.path), warnings, true);
+      if (scene.secondary) {
+        const length = clipLengths.get(scene.secondary.path);
+        const follows = inset && scene.secondaryClipStartSeconds == null && previous?.secondary &&
+          samePath(scene.secondary.path, previous.secondary.path);
+        const next = follows ? previous.secondaryOffset + previous.duration : 0;
+        scene.secondaryOffset = follows ? (length > 0 ? next % length : next) : clipOffset(scene, length, warnings, true);
+      }
       if (scene.narrationExtended) warnings.push('Scene ' + (scene.index + 1) + ' was extended to ' + scene.duration.toFixed(1) + ' seconds to keep the narration intact.');
+      previous = scene;
     }
     const width = (project.aspect === 'portrait' ? 1080 : 1920) / (preview ? 2 : 1);
     const height = (project.aspect === 'portrait' ? 1920 : 1080) / (preview ? 2 : 1);
@@ -782,13 +891,13 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
         const progress = seconds => report(36 + 60 * (completed + Math.min(seconds, scene.duration)) / duration, message);
         progress(0);
         segments.push(await renderScene({
-          project, scene, index, width, height, cwd: temp, ffmpegPath: ffmpeg, preview, encoder, signal, progress
+          project, scene, index, width, height, fps, cwd: temp, ffmpegPath: ffmpeg, preview, encoder, signal, progress
         }));
         completed += scene.duration;
       }
       return segments;
     }
-    let encoder = await chooseEncoder(ffmpeg, { width, height, cwd: temp, preview, signal });
+    let encoder = await chooseEncoder(ffmpeg, { width, height, fps, cwd: temp, preview, signal });
     let segments;
     try {
       segments = await renderSegments(encoder);
@@ -810,7 +919,8 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
       '-f', 'concat', '-safe', '1', '-i', 'scene-list.txt',
       ...(narrated ? ['-i', 'narration.wav'] : []),
       '-map', '0:v:0',
-      ...(narrated ? ['-map', '1:a:0', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100'] : ['-an']),
+      ...(narrated ? ['-map', '1:a:0', '-af', 'highpass=f=65,loudnorm=I=-18:TP=-2:LRA=7',
+        '-c:a', 'aac', '-b:a', '128k', '-ar', '48000'] : ['-an']),
       '-c:v', 'copy', '-movflags', '+faststart', 'ready.mp4'
     ], { cwd: temp, signal, message: 'Could not combine the scenes into an MP4.' });
     abortIfNeeded(signal);

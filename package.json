@@ -1,6 +1,6 @@
 {
   "name": "splice-desk",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "A prompt-driven desktop studio for commentary videos.",
   "main": "main.cjs",

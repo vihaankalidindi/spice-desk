@@ -28,13 +28,14 @@ async function verify(appPath) {
   try {
     const voiceEngine = createVoiceEngine({ resourcesPath: resources, cachePath: path.join(temporary, 'voice') });
     assert.equal(voiceEngine.status().available, true, 'The native voice runtime or model is missing.');
+    assert.equal(voiceEngine.status().wordTimingAvailable, true, 'The caption timing model is missing.');
     const outputPath = path.join(temporary, 'verification.mp4');
     const result = await renderVideo({
       project: {
         title: 'Mac export check',
         aspect: 'portrait',
-        visualLayout: 'split',
-        captionStyle: 'punch',
+        visualLayout: 'commentary',
+        captionStyle: 'word',
         scenes: [
           {
             clipPath: path.join(shots, 'daylight.mp4'),
@@ -52,6 +53,7 @@ async function verify(appPath) {
       signal: AbortSignal.timeout(120_000),
     });
     assert.equal(result.sceneTimings.length, 2);
+    assert.deepEqual(result.warnings, [], 'The export could not align the captions.');
     assert.ok(['videotoolbox', 'libx264'].includes(result.encoder));
 
     const { stdout: probe } = await run(ffprobe, [
@@ -75,7 +77,7 @@ async function verify(appPath) {
     ], { encoding: 'buffer' });
     assert.ok(titlePixels.filter(pixel => pixel > 190).length > 300, 'The title font did not render.');
 
-    console.log(`Native arm64 voice and split-video export passed using ${result.encoder}.`);
+    console.log(`Native arm64 narration, word captions, and commentary export passed using ${result.encoder}.`);
   } finally {
     await fs.rm(temporary, { recursive: true, force: true });
   }

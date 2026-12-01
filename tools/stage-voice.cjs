@@ -10,6 +10,8 @@ const stage = path.resolve(__dirname, '..', 'stage');
 const downloads = path.join(stage, 'voice-downloads');
 const version = '2.0.2';
 const modelArchive = 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2';
+const alignmentModel = 'english-mfa-v3.1.0';
+const alignmentArchive = alignmentModel + '.tar.bz2';
 const ortVersion = '1.28.2';
 const windowsOrt = {
   directory: 'onnxruntime-win-x64-MT-Release-1.28.2',
@@ -84,7 +86,7 @@ async function main() {
   const configuration = nativeTargets[platform];
   const target = path.join(stage, platform, 'voice');
   const marker = path.join(target, 'STAGED.txt');
-  const stamp = `${version} ${modelArchive} with model license\n`;
+  const stamp = `${version} ${modelArchive} ${alignmentArchive} with model licenses\n`;
   if (await fs.readFile(marker, 'utf8').catch(() => '') === stamp) {
     console.log(`Local AI voice already staged for ${platform}.`);
     return;
@@ -93,11 +95,13 @@ async function main() {
   await fs.mkdir(downloads, { recursive: true });
   const nativeName = `sherpa-onnx-${platform}-${configuration.arch}`;
   const ortName = configuration.ort.directory + configuration.ort.extension;
-  const [javascript, native, model, sherpaLicense, ort, modelLicense] = await Promise.all([
+  const [javascript, native, model, alignment, sherpaLicense, ort, modelLicense] = await Promise.all([
     npmPackage('sherpa-onnx-node', 'dcebf1db8650a52987342accb2b9a0faba91f079ee970f90aae047202db3af57'),
     npmPackage(nativeName, configuration.hash),
     obtain(modelArchive, `https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/${modelArchive}`,
       '82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427'),
+    obtain(alignmentArchive, 'https://github.com/k2-fsa/sherpa-onnx/releases/download/fa-models/' + alignmentArchive,
+      '86235e50fc9a8d9351c5622756c2cacd5164e3211fcbdf84bedbd00c98e916da'),
     obtain('sherpa-license.txt', `https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v${version}/LICENSE`,
       'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'),
     obtain(ortName, `https://github.com/csukuangfj/onnxruntime-libs/releases/download/v${ortVersion}/${ortName}`,
@@ -114,6 +118,8 @@ async function main() {
       extract(javascript, path.join(pending, 'node_modules', 'sherpa-onnx-node')),
       extract(native, path.join(pending, 'node_modules', nativeName)),
       extract(model, path.join(pending, 'model')),
+      extract(alignment, path.join(pending, 'alignment'), ...['README.md', 'meta.json', 'final.alimdl', 'tree', 'lexicon.txt', 'lda.mat', 'phones.txt']
+        .map(name => alignmentModel + '/' + name)),
       extractOrtNotices(ort, configuration.ort.directory, path.join(licenses, 'onnxruntime')),
     ]);
     await fs.copyFile(sherpaLicense, path.join(licenses, 'sherpa-onnx-LICENSE.txt'));
@@ -122,6 +128,9 @@ async function main() {
       'Supertonic 3 by Supertone Inc. Local ONNX int8 conversion by the sherpa-onnx project.\n'
       + 'Model source: https://huggingface.co/Supertone/supertonic-3\n'
       + 'The model is distributed under the OpenRAIL-M license. See licenses/Supertonic-3-OpenRAIL-M.txt for its use restrictions.\n'
+      + 'English MFA acoustic model v3.1.0 by Montreal Corpus Tools, repackaged by sherpa-onnx for local caption timing.\n'
+      + 'Model card at https://mfa-models.readthedocs.io/en/latest/acoustic/English/English%20MFA%20acoustic%20model%20v3_1_0.html\n'
+      + 'Distributed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). See alignment/README.md.\n'
       + `Inference runtime: sherpa-onnx ${version} (Apache 2.0) and ONNX Runtime (MIT).\n`);
     await fs.writeFile(path.join(pending, 'STAGED.txt'), stamp);
     await fs.rm(target, { recursive: true, force: true });

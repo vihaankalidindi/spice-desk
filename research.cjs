@@ -297,7 +297,7 @@ const PLAN_INSTRUCTION = [
   'Pitch a concrete first image and the question or contradiction it can immediately open. This is a lead to investigate, so do not invent an event or a fact.',
   'Give three to five distinct English Wikipedia search phrases for named people, places, events, objects or evidence that can advance the story.',
   'Give six to eight two-to-five-word English Wikimedia Commons searches for distinct, complementary shots across the story. Search visible subjects and their actions, settings or details, such as "wolf pack river crossing", "wolves winter tracks", and "Yellowstone aerial winter".',
-  'Plan for two moving clips on screen together. Find angles that can pair, such as the subject in action beside its environment, or a process beside a moving close-up of its result. Skip vague searches like "dramatic video background".',
+  'Plan distinct moving evidence shots for the story beats. For the commentary inset, also look for a longer context shot that can run behind several insets. Skip vague searches like "dramatic video background".',
   'If the creator explicitly asks for unrelated footage, search concrete varied subjects that fit the requested footage style.',
 ].join('\n');
 
@@ -306,10 +306,10 @@ const OUTLINE_INSTRUCTION = [
   REFERENCE_RULE,
   'Choose a verified opening shot when one fits. Its first scene must begin with a consequential action, revealing detail, sourced contradiction or sharp question and establish why viewers should keep watching.',
   'Give every scene a specific heading under 45 characters and one new editorial beat under 140 characters. Build a chain of concrete events, causes, discoveries and consequences that pays off the opening. Skip generic headings such as Introduction, Context, or Conclusion.',
-  'Each beat plays two moving clips simultaneously. Put the main visible subject with its action or setting in shot and a complementary view in companionShot. Each field uses two to six English keywords. Choose a pair that clarifies the beat, such as an action alongside its consequence or the subject alongside its environment.',
-  'Read candidates by title, description and keywords. Copy the exact clipId and secondaryClipId from distinct suitable clips. Supply up to two relevant substitutes per panel. Avoid adjacent reuse and footage with embedded presentation text when an equally relevant alternative exists.',
-  'Keep each panel relevant to the story or to an explicit requested footage style. Contextual footage can illustrate a setting or process without being presented as footage of the claimed event. If one panel lacks a relevant match, leave that ID blank and describe the desired footage in its shot field. Skip decorative cutaways.',
-  'For the whole video, put the central visible subject or setting in contextShot. Select up to eight contextClipIds that are safe to show wherever a scene-specific shot is missing. Choose clips closely related to the story or the explicit background request.',
+  'Put the main visible subject with its action or setting in shot. For the commentary inset or two panels, describe a complementary view in companionShot. Each shot field uses two to six English keywords. A blurred extension or full frame uses one clip. Leave the secondary fields empty for those layouts.',
+  'Read candidates by title, description and keywords. Copy the exact clipId and secondaryClipId from suitable clips. Supply up to two relevant substitutes per shot. Prefer subject changes in adjacent main shots and footage without embedded presentation text.',
+  'Keep footage relevant to the story or to an explicit requested footage style. Contextual footage can illustrate a setting or process without being presented as footage of the claimed event. If a shot lacks a relevant match, leave that ID blank and describe the desired footage. Skip decorative cutaways.',
+  'For the whole video, put the central visible subject or setting in contextShot. Select up to eight contextClipIds that are safe to show wherever a scene-specific shot is missing. For the commentary inset, list the longest suitable continuous background first. Choose clips closely related to the story or the explicit background request.',
   'Use only the supplied excerpts for specific factual claims. Assign only source IDs that support the beat. An uncited beat may be commentary, clearly hypothetical, or a transition.',
   'Stay in the language of the user prompt unless the brief requests another language. Copy ID strings exactly.',
 ].join('\n');
@@ -321,7 +321,7 @@ const SCRIPT_INSTRUCTION = [
   'Start the first scene on a sourced surprise, consequential action or precise question. Put the most interesting thing in its first sentence. Skip greetings, "imagine this", topic announcements, channel calls to action and claims that the viewer won’t believe something.',
   'Use each cut to advance a cause, reveal a consequence or change the viewer’s perspective. Avoid repeating the previous beat or filling space with generic transitions. Resolve the opening with a specific payoff, not a recap.',
   'When both selected clips have a concrete connection the metadata supports, explain that connection. Refer to something as visible only when the selected clip’s title or description clearly identifies it. Avoid directions such as "on the left". Never add an exact gesture, event, identity, or location based only on the requested shot.',
-  'Narration is only what a voice will speak. Keep headings, timestamps, citations and production instructions out.',
+  'Narration is only what a voice will speak. Use complete, conversational sentences with punctuation for natural pauses. Write uncommon abbreviations and numerals as they should be read aloud when pronunciation would be ambiguous. Keep headings, timestamps, citations and production instructions out.',
   'When previous scenes are supplied, preserve wording that still fits the revision notes and available sources.',
   'Foreground text is a concise label, concrete takeaway, time, place, or sourced figure that adds context to the shot. Keep it under 62 characters. Do not transcribe the narration.',
   'Ground factual claims in the provided excerpts and paraphrase them. Prefer sourced names, actions and consequences over broad generalizations. Clearly frame opinions and hypotheticals. Omit unsupported factual details.',
@@ -421,13 +421,14 @@ function clipDetail(clip) {
   return clip ? { title: clip.title, description: clip.description } : undefined;
 }
 
-function makeOutline(response, sceneCount, sourceIds, assets) {
+function makeOutline(response, sceneCount, sourceIds, assets, visualLayout) {
   if (list(response.scenes).length !== sceneCount) throw new Error('Gemini returned an incomplete scene outline. Try generating again.');
-  const clips = assets.map(({ id, title, description, keywords, fingerprint }) => ({
+  const clips = assets.map(({ id, title, description, keywords, fingerprint, duration }) => ({
     id,
     title,
     description,
     fingerprint,
+    duration,
     titleWords: shotWords(title),
     descriptorWords: shotWords([description, ...keywords].join(' ')),
   }));
@@ -436,6 +437,10 @@ function makeOutline(response, sceneCount, sourceIds, assets) {
     preferred: list(response.contextClipIds).slice(0, 8),
   };
   const uses = new Map();
+  const paired = visualLayout === 'commentary' || visualLayout === 'split';
+  const background = visualLayout === 'commentary' ? chooseClip(
+    clips.slice().sort((a, b) => b.duration - a.duration), uses, 0, context
+  ) : undefined;
   const scenes = response.scenes.map((scene, index) => {
     const heading = clean(scene?.heading, 100);
     const beat = clean(scene?.beat, 240);
@@ -444,18 +449,18 @@ function makeOutline(response, sceneCount, sourceIds, assets) {
     const words = shotWords(shot);
     const alternatives = list(scene?.alternateClipIds).slice(0, 2);
     const primary = chooseClip(clips, uses, index, { words, preferred: [scene?.clipId, ...alternatives] });
-    const companion = chooseClip(clips, uses, index, {
+    const companion = paired ? chooseClip(clips, uses, index, {
       words: shotWords(companionShot),
       preferred: [scene?.secondaryClipId, ...list(scene?.secondaryAlternateClipIds).slice(0, 2)],
       relatedWords: words,
       relatedIds: [scene?.clipId, ...alternatives],
       avoid: primary,
-    });
+    }) : undefined;
     const mainClip = primary ?? companion ?? chooseClip(clips, uses, index, context);
-    const secondClip = mainClip && ((primary ? companion : undefined) ?? chooseClip(clips, uses, index, {
-      ...context, avoid: mainClip,
-    }));
-    for (const clip of [mainClip, secondClip].filter(Boolean)) {
+    const continuous = background && background.fingerprint !== mainClip?.fingerprint ? background : undefined;
+    const secondClip = paired && mainClip && (continuous ?? (primary ? companion : undefined) ??
+      chooseClip(clips, uses, index, { ...context, avoid: mainClip }));
+    for (const clip of [mainClip, secondClip === continuous ? undefined : secondClip].filter(Boolean)) {
       uses.set(clip.id, { index, count: (uses.get(clip.id)?.count ?? 0) + 1 });
     }
     return {
@@ -534,7 +539,7 @@ async function writeScenes({ auth, brief, title, angle, outline, sources, source
 }
 
 async function createDraft({
-  prompt, targetSeconds, aspect, previous, feedback, excludedSourceIds, addedSourceUrls, addedSources,
+  prompt, targetSeconds, aspect, visualLayout = 'split', previous, feedback, excludedSourceIds, addedSourceUrls, addedSources,
   apiKey, model, onProgress = () => {}, signal,
 } = {}) {
   const topic = clean(prompt, 6000);
@@ -559,6 +564,7 @@ async function createDraft({
     prompt: topic,
     targetSeconds: duration,
     aspect: aspect === 'portrait' ? 'portrait' : 'landscape',
+    visualLayout,
     ...(revisionNotes ? { revisionNotes } : {}),
     ...(samePrompt ? {
       ...(!excludes.size ? { previousTitle: clean(previous.title, 140) } : {}),
@@ -587,7 +593,7 @@ async function createDraft({
   }, object({
     description: string, contextShot: string, contextClipIds: strings(8), scenes: array(OUTLINE_SCENE, sceneCount),
   }), signal, 16000);
-  const outline = makeOutline(response, sceneCount, sourceIds, assets);
+  const outline = makeOutline(response, sceneCount, sourceIds, assets, visualLayout);
   const scenes = await writeScenes({
     auth, brief, title, angle, outline, sources, sourceIds,
     previousScenes: revisionNotes ? previousScenes : [], signal, onProgress,
@@ -595,7 +601,7 @@ async function createDraft({
   const usedSources = new Set(scenes.flatMap((scene) => scene.sourceIds));
   if (sources.length && !usedSources.size) warnings.push('The script has no source citations. Review the claims before approving.');
   const pairedScenes = scenes.filter((scene) => scene.secondaryClipId).length;
-  if (assets.length && pairedScenes < scenes.length) {
+  if (assets.length && ['commentary', 'split'].includes(visualLayout) && pairedScenes < scenes.length) {
     warnings.push('Found two distinct relevant clips for ' + pairedScenes + ' of ' + scenes.length
       + ' scenes. Review the remaining visuals or add your own footage.');
   }

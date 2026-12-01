@@ -202,7 +202,7 @@ function renderControls() {
   byId('video-controls').hidden = !hasProject;
   byId('caption-style').value = state.project?.captionStyle || 'punch';
   byId('video-layout').value = state.project?.aspect || 'portrait';
-  byId('visual-layout').value = state.project?.visualLayout || 'split';
+  byId('visual-layout').value = state.project?.visualLayout || 'commentary';
   byId('build-preview').hidden = fullPreview;
   byId('open-review').hidden = !fullPreview || state.view === 'preview';
   byId('preview-badge').textContent = !hasProject ? 'Sample'
@@ -322,7 +322,8 @@ function adoptProject(project, savedPath = '') {
   state.durationTouched = false;
   state.aspectTouched = false;
   const seconds = Number(project.targetSeconds) || 60;
-  formatInput(seconds >= 180 && (seconds > 180 || project.aspect === 'landscape') ? 'long' : 'short', seconds, project.aspect);
+  const long = seconds > 180 || (seconds === 180 && (project.visualLayout === 'blur' || project.aspect === 'landscape'));
+  formatInput(long ? 'long' : 'short', seconds, project.aspect);
   invalidatePreview();
   focusView('draft');
 }
@@ -432,14 +433,14 @@ function replaceScenes(scenes, selected, tab = state.tab) {
   revealSelectedScene();
 }
 
-function emptyScene(heading) {
+function emptyScene(heading, layout) {
   return { heading, overlay: '', narration: '', sourceIds: [], clipId: '', clipPath: '',
     clipStartSeconds: null, secondaryClipId: '', secondaryClipPath: '', secondaryClipStartSeconds: null,
-    durationSeconds: 0, framing: 'fill', visual: 'auto' };
+    durationSeconds: 0, framing: layout === 'blur' ? 'fit' : 'fill', visual: 'auto' };
 }
 
 function addScene() {
-  const scenes = state.project?.scenes.toSpliced(state.sceneIndex + 1, 0, emptyScene(''));
+  const scenes = state.project?.scenes.toSpliced(state.sceneIndex + 1, 0, emptyScene('', state.project.visualLayout));
   if (!scenes || scenes.length > sceneLimit) return;
   replaceScenes(scenes, state.sceneIndex + 1, 'script');
   byId('scene-heading').focus();
@@ -609,12 +610,13 @@ function renderScene(container) {
   group.append(visualRow);
 
   const panels = node('div', 'scene-panels');
-  const split = project.visualLayout !== 'single';
+  const inset = project.visualLayout === 'commentary';
+  const split = project.visualLayout === 'split';
   const horizontal = project.aspect === 'landscape';
-  const firstLabel = split ? horizontal ? 'Left panel' : 'Top panel' : 'Background footage';
+  const firstLabel = inset ? 'Inset footage' : split ? horizontal ? 'Left panel' : 'Top panel' : 'Footage';
   panels.append(scenePanel({ panel: 'primary', label: firstLabel, project, scene, index, visual }));
-  if (split) {
-    const secondLabel = horizontal ? 'Right panel' : 'Bottom panel';
+  if (split || inset) {
+    const secondLabel = inset ? 'Moving background' : horizontal ? 'Right panel' : 'Bottom panel';
     panels.append(scenePanel({ panel: 'secondary', label: secondLabel, project, scene, index, visual }));
   }
   group.append(panels);
@@ -929,9 +931,9 @@ function startDraft(event) {
     return;
   }
   syncPromptOptions();
-  const long = document.querySelector('input[name="format"]:checked').value === 'long';
-  const seconds = Math.round(Number(byId('duration').value) * (long ? 60 : 1));
-  return generateDraft({ prompt, targetSeconds: seconds, aspect: byId('aspect').value });
+  const format = document.querySelector('input[name="format"]:checked').value;
+  const seconds = Math.round(Number(byId('duration').value) * (format === 'long' ? 60 : 1));
+  return generateDraft({ prompt, targetSeconds: seconds, aspect: byId('aspect').value, format });
 }
 
 function reviseDraft(event) {
@@ -977,9 +979,9 @@ function startBlankProject() {
     targetSeconds: Number.isFinite(seconds) ? Math.max(15, Math.min(1800, seconds)) : long ? 600 : 60,
     aspect: byId('aspect').value,
     background: 'auto',
-    captionStyle: 'punch',
-    visualLayout: 'split',
-    scenes: [emptyScene('Opening')],
+    captionStyle: long ? 'punch' : 'word',
+    visualLayout: long ? 'blur' : 'commentary',
+    scenes: [emptyScene('Opening', long ? 'blur' : 'commentary')],
     sources: [],
     assets: [],
     clips: [],
