@@ -26,6 +26,10 @@ The Mac app uses ad hoc signing and ships without Apple notarization. macOS may 
 
 The app stores imported footage and downloaded media in your user profile. Save a project as a `.splice.json` file. Project files reopen on the same computer with their local media cache.
 
+## Alpha versions
+
+Alpha releases use `0.MINOR.PATCH`. Increase the middle number for a feature release. Increase the third number for small updates and bug fixes, such as `0.3.0` to `0.3.1`.
+
 ## Build from source
 
 Use Node.js 22.12 or newer. On Windows x64, run the following commands.
