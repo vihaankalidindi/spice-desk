@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https://upload.wikimedia.org https://thumb.wikimedia.org studio-media:; media-src studio-media:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: https://upload.wikimedia.org https://thumb.wikimedia.org studio-media:; media-src studio-media:; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Splice Desk</title>
   <link rel="stylesheet" href="styles.css">
   <script src="app.js" defer></script>
@@ -198,7 +198,7 @@
             <div class="video-controls" id="video-controls" hidden>
               <div class="field"><label for="caption-style">Caption style</label><select id="caption-style"><option value="word">Word by word</option><option value="punch">Punch</option><option value="classic">Classic</option><option value="off">Off</option></select></div>
               <div class="field"><label for="video-layout">Video layout</label><select id="video-layout"><option value="portrait">Vertical</option><option value="landscape">Landscape</option></select></div>
-              <div class="field"><label for="visual-layout">Footage layout</label><select id="visual-layout"><option value="commentary">Commentary inset</option><option value="blur">Blurred extension</option><option value="split">Two panels</option><option value="single">Full frame</option></select></div>
+              <div class="field"><label for="visual-layout">Footage layout</label><select id="visual-layout"><option value="topic">Topic images</option><option value="commentary">Commentary inset</option><option value="blur">Blurred extension</option><option value="split">Two panels</option><option value="single">Full frame</option></select></div>
             </div>
           </section>
         </div>
@@ -218,13 +218,50 @@
         <label for="model">Gemini model</label>
         <input type="text" id="model" spellcheck="false" maxlength="100" required>
       </div>
+      <fieldset class="voice-settings">
+        <legend>ElevenLabs narration</legend>
+        <div class="field">
+          <label for="eleven-key">ElevenLabs API key</label>
+          <input type="password" id="eleven-key" autocomplete="off" spellcheck="false" maxlength="400">
+          <p class="field-hint"><button type="button" class="link-button" id="get-eleven-key">Get an ElevenLabs key <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg></button>. Narration uses your ElevenLabs credits.</p>
+        </div>
+        <label class="voice-toggle"><input type="checkbox" id="eleven-enabled"> Use ElevenLabs when a key is available</label>
+        <div class="field">
+          <label for="eleven-voice">Voice ID</label>
+          <div class="voice-choice-row">
+            <input type="text" id="eleven-voice" spellcheck="false" maxlength="100">
+            <button class="button button-soft" type="button" id="load-voices">Load voices</button>
+          </div>
+          <select id="eleven-voice-list" aria-label="Voices from ElevenLabs" hidden></select>
+        </div>
+        <div class="field">
+          <label for="eleven-model">ElevenLabs model</label>
+          <input type="text" id="eleven-model" spellcheck="false" maxlength="82">
+        </div>
+        <div class="field-columns">
+          <div class="field"><label for="eleven-speed">Speed</label><input id="eleven-speed" type="number" min="0.7" max="1.2" step="0.01" required></div>
+          <div class="field"><label for="eleven-stability">Stability</label><input id="eleven-stability" type="number" min="0" max="1" step="0.01" required></div>
+        </div>
+        <p class="field-hint">Lower stability gives the voice more variation. Build a new preview after changing the voice.</p>
+      </fieldset>
       <p class="field-hint" id="voice-status"></p>
       <p class="dialog-error" id="settings-error" role="alert" hidden></p>
       <div class="dialog-actions">
-        <button class="button button-soft" type="button" id="remove-key" hidden>Remove key</button>
+        <button class="button button-soft" type="button" id="remove-key" hidden>Remove Gemini key</button>
+        <button class="button button-soft" type="button" id="remove-eleven-key" hidden>Remove ElevenLabs key</button>
         <button class="button button-primary" id="save-settings" type="submit">Save settings</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="image-placement-dialog" aria-labelledby="image-placement-title">
+    <div class="dialog-heading"><h2 id="image-placement-title">Review image placements</h2></div>
+    <p class="field-hint">Does this fit your vision? Select which images to place, then build a preview to see them in context.</p>
+    <div id="image-placement-list" class="placement-list"></div>
+    <div class="dialog-actions">
+      <button class="button button-soft" type="button" id="cancel-placements">Keep current images</button>
+      <button class="button button-primary" type="button" id="apply-placements">Apply selected images</button>
+    </div>
   </dialog>
 
   <dialog id="reset-dialog" aria-labelledby="reset-title">

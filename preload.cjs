@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const bridge = {};
 for (const name of [
-  'getSettings', 'saveSettings', 'createDraft', 'demo', 'addClips', 'preview', 'previewScene',
+  'getSettings', 'saveSettings', 'listVoices', 'suggestImages', 'createDraft', 'demo', 'addClips', 'preview', 'previewScene',
   'exportVideo', 'cancel', 'saveProject', 'openProject', 'openExternal', 'showItem',
 ]) {
   bridge[name] = payload => ipcRenderer.invoke(`studio:${name}`, payload);

@@ -4,11 +4,12 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
-const { commonsMedia } = require('./project.cjs');
+const { commonsMedia, isPhoto } = require('./project.cjs');
 
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.m4v', '.mkv', '.webm', '.ogv', '.ogg', '.avi']);
 const DOWNLOAD_LIMIT = 150 * 1024 * 1024;
 const IMPORT_LIMIT = 4 * 1024 * 1024 * 1024;
+const IMAGE_LIMIT = 30 * 1024 * 1024;
 const MIME_TYPES = {
   '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime',
   '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.ogv': 'video/ogg',
@@ -20,8 +21,12 @@ function inside(parent, filename) {
   return relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-async function ownedVideo(folder, filename) {
-  if (!filename || !path.isAbsolute(filename) || !VIDEO_EXTENSIONS.has(path.extname(filename).toLowerCase())) return '';
+function allowedMedia(filename, kind) {
+  return kind === 'image' ? isPhoto(filename) : VIDEO_EXTENSIONS.has(path.extname(filename).toLowerCase());
+}
+
+async function ownedMedia(folder, filename, kind = 'video') {
+  if (!filename || !path.isAbsolute(filename) || !allowedMedia(filename, kind)) return '';
   try {
     const [base, resolved] = await Promise.all([fs.realpath(folder), fs.realpath(filename)]);
     const stats = await fs.stat(resolved);
@@ -31,13 +36,15 @@ async function ownedVideo(folder, filename) {
   }
 }
 
-async function downloadVideo(asset, folder, signal) {
-  const url = commonsMedia(asset.downloadUrl);
-  if (!url) throw new Error('The footage link was unavailable.');
+async function downloadMedia(asset, folder, signal) {
+  const kind = asset.kind === 'image' ? 'image' : 'video';
+  const limit = kind === 'image' ? IMAGE_LIMIT : DOWNLOAD_LIMIT;
+  const url = commonsMedia(asset.downloadUrl, false, kind);
+  if (!url) throw new Error('The media link was unavailable.');
   const extension = path.extname(new URL(url).pathname).toLowerCase();
   const key = createHash('sha256').update(url).digest('hex');
   const filename = path.join(folder, key + extension);
-  const cached = await ownedVideo(folder, filename);
+  const cached = await ownedMedia(folder, filename, kind);
   if (cached) return cached;
 
   const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
@@ -48,13 +55,15 @@ async function downloadVideo(asset, folder, signal) {
   });
   const contentType = response.headers.get('content-type')?.split(';')[0].toLowerCase();
   const isOgg = extension === '.ogg' || extension === '.ogv';
-  if (!response.ok || !response.body || (!contentType?.startsWith('video/') && !(isOgg && contentType === 'application/ogg'))) {
+  const validType = kind === 'image' ? /^image\/(?:jpeg|png|webp|bmp|x-ms-bmp)$/iu.test(contentType || '')
+    : contentType?.startsWith('video/') || (isOgg && contentType === 'application/ogg');
+  if (!response.ok || !response.body || !validType) {
     await response.body?.cancel();
-    throw new Error('Wikimedia Commons did not return a playable video file.');
+    throw new Error('Wikimedia Commons did not return the expected media file.');
   }
-  if (Number(response.headers.get('content-length')) > DOWNLOAD_LIMIT) {
+  if (Number(response.headers.get('content-length')) > limit) {
     await response.body.cancel();
-    throw new Error('The footage exceeds the 150 MB download limit.');
+    throw new Error('The media download exceeds the size limit.');
   }
 
   const temporary = path.join(folder, `${key}.${randomUUID()}.download`);
@@ -62,7 +71,7 @@ async function downloadVideo(asset, folder, signal) {
   const meter = new Transform({
     transform(chunk, _encoding, callback) {
       received += chunk.length;
-      if (received > DOWNLOAD_LIMIT) callback(new Error('The footage exceeds the 150 MB download limit.'));
+      if (received > limit) callback(new Error('The media download exceeds the size limit.'));
       else callback(null, chunk);
     },
   });
@@ -77,11 +86,13 @@ async function downloadVideo(asset, folder, signal) {
   }
 }
 
-async function importVideo(source, folder) {
-  const extension = path.extname(source).toLowerCase();
-  if (!VIDEO_EXTENSIONS.has(extension)) throw new Error('Choose an MP4, MOV, M4V, MKV, WebM, OGV, or AVI video.');
+async function importMedia(source, folder, kind) {
+  if (!allowedMedia(source, kind)) throw new Error(kind === 'image' ? 'Choose a JPG, PNG, WebP, or BMP image.'
+    : 'Choose an MP4, MOV, M4V, MKV, WebM, OGV, or AVI video.');
   const info = await fs.stat(source);
-  if (!info.isFile() || info.size === 0 || info.size > IMPORT_LIMIT) throw new Error('Choose a nonempty video smaller than 4 GB.');
+  if (!info.isFile() || info.size === 0 || info.size > (kind === 'image' ? IMAGE_LIMIT : IMPORT_LIMIT)) {
+    throw new Error(kind === 'image' ? 'Choose a nonempty image smaller than 30 MB.' : 'Choose a nonempty video smaller than 4 GB.');
+  }
   const importFolder = path.join(folder, randomUUID());
   await fs.mkdir(importFolder);
   const target = path.join(importFolder, path.basename(source));
@@ -152,4 +163,4 @@ function createMediaRegistry() {
   };
 }
 
-module.exports = { createMediaRegistry, downloadVideo, importVideo, ownedVideo };
+module.exports = { createMediaRegistry, downloadMedia, importMedia, ownedMedia };

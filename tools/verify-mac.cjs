@@ -34,16 +34,17 @@ async function verify(appPath) {
       project: {
         title: 'Mac export check',
         aspect: 'portrait',
-        visualLayout: 'commentary',
+        visualLayout: 'topic',
         captionStyle: 'word',
         scenes: [
           {
-            clipPath: path.join(shots, 'daylight.mp4'),
-            secondaryClipPath: path.join(shots, 'orbit.mp4'),
+            clipPath: path.join(shots, 'daylight.jpg'),
+            secondaryClipPath: path.join(shots, 'minecraft-parkour-01.mp4'),
             heading: 'Earth from above',
             narration: 'From orbit, Earth glows beneath a thin blue atmosphere.',
           },
-          { heading: 'Readable captions and titles', visual: 'title', durationSeconds: 1 },
+          { heading: 'Readable captions and titles', visual: 'title', durationSeconds: 1,
+            secondaryClipPath: path.join(shots, 'minecraft-parkour-01.mp4') },
         ],
       },
       outputPath,
@@ -73,7 +74,7 @@ async function verify(appPath) {
     const titleTime = String(result.sceneTimings[1].start + 0.3);
     const { stdout: titlePixels } = await run(ffmpeg, [
       '-v', 'error', '-ss', titleTime, '-i', outputPath, '-frames:v', '1',
-      '-vf', 'crop=920:280:74:440,format=gray', '-f', 'rawvideo', 'pipe:1',
+      '-vf', 'crop=740:230:170:320,format=gray', '-f', 'rawvideo', 'pipe:1',
     ], { encoding: 'buffer' });
     assert.ok(titlePixels.filter(pixel => pixel > 190).length > 300, 'The title font did not render.');
 

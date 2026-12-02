@@ -4,6 +4,7 @@ const byId = (id) => document.getElementById(id);
 const api = window.studio;
 const defaultModel = 'gemini-3.5-flash-lite';
 const sceneLimit = 150;
+const isPhoto = value => /\.(?:png|jpe?g|webp|bmp)$/iu.test(value || '');
 const clipFields = {
   primary: { path: 'clipPath', id: 'clipId', start: 'clipStartSeconds', control: 'scene-footage', trim: 'scene-trim-in' },
   secondary: { path: 'secondaryClipPath', id: 'secondaryClipId', start: 'secondaryClipStartSeconds',
@@ -25,6 +26,7 @@ const state = {
   savedPath: '',
   exportPath: '',
   replaceAction: null,
+  imageReview: null,
   durationTouched: false,
   aspectTouched: false,
 };
@@ -202,7 +204,7 @@ function renderControls() {
   byId('video-controls').hidden = !hasProject;
   byId('caption-style').value = state.project?.captionStyle || 'punch';
   byId('video-layout').value = state.project?.aspect || 'portrait';
-  byId('visual-layout').value = state.project?.visualLayout || 'commentary';
+  byId('visual-layout').value = state.project?.visualLayout || 'topic';
   byId('build-preview').hidden = fullPreview;
   byId('open-review').hidden = !fullPreview || state.view === 'preview';
   byId('preview-badge').textContent = !hasProject ? 'Sample'
@@ -436,7 +438,7 @@ function replaceScenes(scenes, selected, tab = state.tab) {
 function emptyScene(heading, layout) {
   return { heading, overlay: '', narration: '', sourceIds: [], clipId: '', clipPath: '',
     clipStartSeconds: null, secondaryClipId: '', secondaryClipPath: '', secondaryClipStartSeconds: null,
-    durationSeconds: 0, framing: layout === 'blur' ? 'fit' : 'fill', visual: 'auto' };
+    durationSeconds: 0, framing: ['blur', 'topic'].includes(layout) ? 'fit' : 'fill', visual: 'auto' };
 }
 
 function addScene() {
@@ -548,6 +550,7 @@ function numberInput(value, maximum, emptyValue, onInput) {
 
 function scenePanel({ panel, label, project, scene, index, visual }) {
   const fields = clipFields[panel];
+  const imageOnly = project.visualLayout === 'topic' && panel === 'primary';
   const footage = selectOptions([['', 'Automatic']], '', (value) => {
     const local = value.startsWith('local:');
     const library = value.startsWith('commons:');
@@ -558,32 +561,36 @@ function scenePanel({ panel, label, project, scene, index, visual }) {
       visual: visual.value,
     });
   });
-  if (project.clips?.length) {
+  const imports = (project.clips || []).filter(file => imageOnly ? isPhoto(file) : panel === 'primary' || !isPhoto(file));
+  if (imports.length) {
     const local = node('optgroup');
-    local.label = 'Imported clips';
-    for (const path of project.clips) local.append(option('local:' + path, filename(path)));
+    local.label = imageOnly ? 'Imported images' : 'Imported media';
+    for (const path of imports) local.append(option('local:' + path, filename(path)));
     footage.append(local);
   }
-  const library = (project.assets || []).filter((asset) => asset.downloadUrl || asset.path);
+  const library = (project.assets || []).filter(asset => (asset.downloadUrl || asset.path) &&
+    (imageOnly ? asset.kind === 'image' : panel === 'primary' || asset.kind !== 'image'));
   if (library.length) {
     const commons = node('optgroup');
-    commons.label = 'Research footage';
+    commons.label = imageOnly ? 'Researched images' : 'Researched media';
     for (const asset of library) commons.append(option('commons:' + asset.id, asset.title));
     footage.append(commons);
   }
   footage.value = scene[fields.path] ? 'local:' + scene[fields.path] : scene[fields.id] ? 'commons:' + scene[fields.id] : '';
   if (footage.selectedIndex === -1) footage.value = '';
 
-  const importButton = button('', 'button button-soft import-panel-clip', () => addLocalClips(index, panel), 'plus');
-  const importLabel = 'Import clip for ' + label.toLowerCase();
+  const importButton = button('', 'button button-soft import-panel-clip',
+    () => addLocalClips(index, panel, imageOnly ? 'image' : 'video'), 'plus');
+  const importLabel = imageOnly ? 'Import a topic image' : 'Import clip for ' + label.toLowerCase();
   importButton.title = importLabel;
   importButton.setAttribute('aria-label', importLabel);
   const footageRow = node('div', 'scene-footage-row');
-  footageRow.append(inputField('Clip', fields.control, footage), importButton);
+  footageRow.append(inputField(imageOnly ? 'Image' : 'Clip', fields.control, footage), importButton);
 
   const inPoint = numberInput(scene[fields.start], 86400, null, value => changeScene(index, { [fields.start]: value }));
   const controls = node('div', 'scene-clip-controls');
-  controls.append(footageRow, inputField('Start (sec)', fields.trim, inPoint));
+  controls.append(footageRow);
+  if (!imageOnly) controls.append(inputField('Start (sec)', fields.trim, inPoint));
   const group = node('fieldset', 'scene-clip-group');
   group.append(node('legend', '', label), controls);
   return group;
@@ -610,10 +617,11 @@ function renderScene(container) {
   group.append(visualRow);
 
   const panels = node('div', 'scene-panels');
+  const topic = project.visualLayout === 'topic';
   const inset = project.visualLayout === 'commentary';
   const split = project.visualLayout === 'split';
   const horizontal = project.aspect === 'landscape';
-  const firstLabel = inset ? 'Inset footage' : split ? horizontal ? 'Left panel' : 'Top panel' : 'Footage';
+  const firstLabel = topic ? 'Topic image' : inset ? 'Inset footage' : split ? horizontal ? 'Left panel' : 'Top panel' : 'Footage';
   panels.append(scenePanel({ panel: 'primary', label: firstLabel, project, scene, index, visual }));
   if (split || inset) {
     const secondLabel = inset ? 'Moving background' : horizontal ? 'Right panel' : 'Bottom panel';
@@ -778,11 +786,11 @@ function renderSourceButtons() {
   if (group) group.hidden = !hasSourceChanges();
 }
 
-async function addLocalClips(sceneIndex = null, panel = 'primary') {
+async function addLocalClips(sceneIndex = null, panel = 'primary', kind = 'video') {
   if (state.busy) return;
   notice('');
   try {
-    const paths = await api.addClips();
+    const paths = await api.addClips({ kind });
     if (!Array.isArray(paths) || !paths.length) return;
     const clips = Array.from(new Set([...(state.project.clips || []), ...paths]));
     if (Number.isInteger(sceneIndex)) {
@@ -792,7 +800,10 @@ async function addLocalClips(sceneIndex = null, panel = 'primary') {
         : scene);
       updateProject({ clips, scenes });
     } else {
-      updateProject({ clips, background: 'custom' });
+      updateProject(kind === 'image' ? { clips } : {
+        clips, background: 'custom',
+        ...(state.project.visualLayout === 'topic' ? { backgroundClipPath: paths[0] } : {}),
+      });
     }
     renderEditor();
     renderControls();
@@ -801,10 +812,65 @@ async function addLocalClips(sceneIndex = null, panel = 'primary') {
   }
 }
 
+function reviewImagePlacements(notes) {
+  const project = state.project;
+  return run('draft', 'Preparing your images…', async () => {
+    const placements = await api.suggestImages({ project, notes });
+    if (state.busy.canceling || state.project !== project) return;
+    if (!placements.length) {
+      notice('No clear image matches were found. Try adding placement notes or choose an image in the scene editor.');
+      return;
+    }
+    const list = byId('image-placement-list');
+    list.replaceChildren();
+    state.imageReview = { project, placements: [] };
+    for (const placement of placements) {
+      const scene = project.scenes[placement.index];
+      if (!scene || !project.clips.includes(placement.path)) continue;
+      const row = node('label', 'placement-item');
+      const choice = node('input');
+      choice.type = 'checkbox';
+      choice.checked = true;
+      const thumbnail = node('img', 'placement-thumb');
+      thumbnail.alt = '';
+      thumbnail.src = 'data:image/jpeg;base64,' + placement.thumbnail;
+      const copy = node('div');
+      copy.append(
+        node('strong', '', 'Scene ' + (placement.index + 1) + (scene.heading ? ' · ' + scene.heading : '')),
+        node('p', '', filename(placement.path)),
+      );
+      if (placement.reason) copy.append(node('p', 'field-hint', placement.reason));
+      row.append(choice, thumbnail, copy);
+      list.append(row);
+      state.imageReview.placements.push({ ...placement, choice });
+    }
+    byId('image-placement-dialog').showModal();
+  });
+}
+
+function applyImagePlacements() {
+  const review = state.imageReview;
+  if (review?.project === state.project) {
+    const chosen = new Map(review.placements.filter(placement => placement.choice.checked)
+      .map(placement => [placement.index, placement.path]));
+    if (chosen.size) {
+      updateProject({ scenes: state.project.scenes.map((scene, index) => chosen.has(index)
+        ? { ...scene, clipPath: chosen.get(index), clipId: '', clipStartSeconds: null, visual: 'footage', framing: 'fit' }
+        : scene) });
+      renderEditor();
+      notice('Image placements applied. Build a preview to review the edit.');
+    }
+  }
+  byId('image-placement-dialog').close();
+}
+
 function renderFootage(container) {
   const project = state.project;
   const group = node('div', 'editor-fields');
   const select = node('select');
+  const topic = project.visualLayout === 'topic';
+  const videos = (project.clips || []).filter(file => !isPhoto(file));
+  const photos = (project.clips || []).filter(isPhoto);
   const choices = [
     ['auto', 'Match footage to scenes'],
     ['shuffle', 'Shuffle legacy backgrounds'],
@@ -813,15 +879,35 @@ function renderFootage(container) {
     ['ocean', 'Legacy ocean background'],
     ['custom', 'Shuffle imported clips'],
   ];
-  for (const [value, label] of choices) {
+  const modes = topic ? [['minecraft', 'Random Minecraft parkour'], ...videos.map(file => ['local:' + file, filename(file)])] : choices;
+  for (const [value, label] of modes) {
     const entry = option(value, label);
-    if (value === 'custom' && !project.clips?.length) entry.disabled = true;
+    if (value === 'custom' && !videos.length) entry.disabled = true;
     select.append(entry);
   }
-  select.value = project.background || 'auto';
-  select.addEventListener('change', () => updateProject({ background: select.value }));
-  group.append(inputField('Background', 'background-mode', select));
-  group.append(button('Import local clips', 'button button-soft', addLocalClips, 'plus'));
+  select.value = topic ? (project.background === 'custom' && videos.length ? 'local:' + (project.backgroundClipPath || videos[0]) : 'minecraft')
+    : project.background || 'auto';
+  select.addEventListener('change', () => {
+    const local = topic && select.value.startsWith('local:');
+    updateProject({ background: local ? 'custom' : select.value, backgroundClipPath: local ? select.value.slice(6) : '' });
+  });
+  group.append(inputField(topic ? 'Bottom video' : 'Background', 'background-mode', select));
+  group.append(button(topic ? 'Import background video' : 'Import local video', 'button button-soft', () => addLocalClips(), 'plus'));
+  if (topic && project.background !== 'custom') {
+    group.append(button('Shuffle parkour', 'button button-soft', () => {
+      updateProject({ backgroundSeed: crypto.randomUUID(), background: 'minecraft' });
+      notice('Parkour shuffled. Build a preview to see the selection.');
+    }));
+  }
+  group.append(button('Import topic images', 'button button-soft', () => addLocalClips(null, 'primary', 'image'), 'plus'));
+  if (photos.length) {
+    const notes = node('textarea');
+    notes.maxLength = 2500;
+    notes.placeholder = 'Example: Show the controller photo when the script explains the light bar.';
+    group.append(inputField('Placement notes (optional)', 'image-placement-notes', notes),
+      button('Suggest image placements', 'button button-soft', () => reviewImagePlacements(notes.value), 'spark'),
+      node('p', 'field-hint', 'Gemini uses image thumbnails and the script to suggest placements.'));
+  }
 
   if (project.clips?.length) {
     const list = node('div', 'asset-list');
@@ -835,7 +921,9 @@ function renderFootage(container) {
           clipPath: scene.clipPath === path ? '' : scene.clipPath,
           secondaryClipPath: scene.secondaryClipPath === path ? '' : scene.secondaryClipPath,
         }));
-        updateProject({ clips, scenes, background: clips.length || project.background !== 'custom' ? project.background : 'auto' });
+        const hasVideo = clips.some(file => !isPhoto(file));
+        updateProject({ clips, scenes, background: hasVideo || project.background !== 'custom' ? project.background : topic ? 'minecraft' : 'auto',
+          backgroundClipPath: project.backgroundClipPath === path ? '' : project.backgroundClipPath });
         renderEditor();
         renderControls();
       }));
@@ -844,10 +932,10 @@ function renderFootage(container) {
     group.append(list);
   }
 
-  const assets = project.assets || [];
+  const assets = (project.assets || []).filter(asset => !topic || asset.kind === 'image');
   if (assets.length) {
     const gallery = node('div', 'asset-list');
-    gallery.append(node('p', 'field-hint', 'Research footage'));
+    gallery.append(node('p', 'field-hint', topic ? 'Researched images' : 'Researched media'));
     for (const asset of assets) {
       const item = node('article', 'asset-item');
       if (validThumbnail(asset.thumbnailUrl)) {
@@ -865,7 +953,7 @@ function renderFootage(container) {
       gallery.append(item);
     }
     group.append(gallery);
-  } else if (!project.clips?.length) {
+  } else if (!topic && !project.clips?.length) {
     group.append(node('p', 'field-hint', 'Import footage to use as a background.'));
   }
   container.append(group);
@@ -978,10 +1066,11 @@ function startBlankProject() {
     title: 'Untitled video',
     targetSeconds: Number.isFinite(seconds) ? Math.max(15, Math.min(1800, seconds)) : long ? 600 : 60,
     aspect: byId('aspect').value,
-    background: 'auto',
+    background: long ? 'auto' : 'minecraft',
+    backgroundSeed: crypto.randomUUID(),
     captionStyle: long ? 'punch' : 'word',
-    visualLayout: long ? 'blur' : 'commentary',
-    scenes: [emptyScene('Opening', long ? 'blur' : 'commentary')],
+    visualLayout: long ? 'blur' : 'topic',
+    scenes: [emptyScene('Opening', long ? 'blur' : 'topic')],
     sources: [],
     assets: [],
     clips: [],
@@ -1072,27 +1161,74 @@ function openSettings(message = '') {
   byId('api-key').placeholder = settings.hasKey ? 'A key is already saved' : 'Paste your Gemini API key';
   byId('model').value = settings.model || defaultModel;
   byId('remove-key').hidden = !settings.hasKey;
-  byId('voice-status').textContent = settings.voiceAvailable
+  const voice = settings.elevenVoice || {};
+  byId('eleven-key').value = '';
+  byId('eleven-key').placeholder = settings.hasElevenKey ? 'A key is already saved' : 'Paste your ElevenLabs API key';
+  byId('eleven-enabled').checked = settings.elevenEnabled !== false;
+  byId('eleven-voice').value = voice.id || '';
+  byId('eleven-model').value = voice.model || '';
+  byId('eleven-speed').value = voice.speed ?? 1;
+  byId('eleven-stability').value = voice.stability ?? 0.42;
+  byId('eleven-voice-list').hidden = true;
+  byId('remove-eleven-key').hidden = !settings.hasElevenKey;
+  byId('voice-status').textContent = settings.hasElevenKey && settings.elevenEnabled
+    ? 'ElevenLabs narration is selected.'
+    : settings.voiceAvailable
     ? 'Local AI narration is ready.'
     : 'Local AI narration is unavailable. Check that Splice Desk’s voice files are installed.';
   settingsError(message);
   byId('settings-dialog').showModal();
 }
 
-async function saveSettings(clearKey = false) {
+async function loadVoices() {
+  const control = byId('load-voices');
+  control.disabled = true;
+  settingsError('');
+  try {
+    const voices = await api.listVoices({ elevenKey: byId('eleven-key').value.trim() });
+    if (!byId('settings-dialog').open) return;
+    const list = byId('eleven-voice-list');
+    list.replaceChildren(option('', 'Choose a voice'));
+    for (const voice of voices) list.append(option(voice.id, voice.name));
+    list.value = byId('eleven-voice').value;
+    if (list.selectedIndex === -1) list.value = '';
+    list.hidden = !voices.length;
+    if (!voices.length) settingsError('ElevenLabs returned no voices for this key. Enter a Voice ID to use a voice directly.');
+  } catch (error) {
+    settingsError(plainError(error));
+  } finally {
+    control.disabled = false;
+  }
+}
+
+async function saveSettings(clear = '') {
   const key = byId('api-key').value.trim();
   const model = byId('model').value.trim();
   if (!model) return;
-  const request = { model };
-  if (clearKey) request.clearKey = true;
+  const request = {
+    model,
+    elevenKey: byId('eleven-key').value.trim(),
+    clearElevenKey: clear === 'eleven',
+    elevenEnabled: byId('eleven-enabled').checked,
+    elevenVoice: {
+      id: byId('eleven-voice').value.trim(),
+      model: byId('eleven-model').value.trim(),
+      speed: byId('eleven-speed').valueAsNumber,
+      stability: byId('eleven-stability').valueAsNumber,
+    },
+  };
+  if (clear === 'gemini') request.clearKey = true;
   else if (key) request.apiKey = key;
   const submit = byId('save-settings');
   const remove = byId('remove-key');
+  const removeEleven = byId('remove-eleven-key');
   submit.disabled = true;
   remove.disabled = true;
+  removeEleven.disabled = true;
   try {
-    await api.saveSettings(request);
-    state.settings = await api.getSettings();
+    state.settings = await api.saveSettings(request);
+    invalidatePreview();
+    renderControls();
     status();
     byId('settings-dialog').close();
   } catch (error) {
@@ -1100,6 +1236,7 @@ async function saveSettings(clearKey = false) {
   } finally {
     submit.disabled = false;
     remove.disabled = false;
+    removeEleven.disabled = false;
   }
 }
 
@@ -1167,8 +1304,14 @@ byId('timeline-strip').addEventListener('keydown', event => {
 byId('caption-style').addEventListener('change', event => updateProject({ captionStyle: event.target.value }));
 for (const [id, property] of [['video-layout', 'aspect'], ['visual-layout', 'visualLayout']]) {
   byId(id).addEventListener('change', event => {
-    updateProject({ [property]: event.target.value });
-    if (state.view === 'draft' && state.tab === 'scene') renderEditor();
+    const value = event.target.value;
+    const update = { [property]: value };
+    if (property === 'visualLayout') {
+      if (value === 'topic' && state.project.background !== 'custom') update.background = 'minecraft';
+      if (value !== 'topic' && state.project.background === 'minecraft') update.background = 'auto';
+    }
+    updateProject(update);
+    if (state.view === 'draft' && ['scene', 'footage'].includes(state.tab)) renderEditor();
   });
 }
 byId('open-review').addEventListener('click', () => focusView('preview'));
@@ -1177,13 +1320,31 @@ byId('show-export').addEventListener('click', showFile);
 byId('cancel-job').addEventListener('click', cancel);
 byId('notice-dismiss').addEventListener('click', () => notice(''));
 byId('settings').addEventListener('click', () => openSettings());
+byId('apply-placements').addEventListener('click', applyImagePlacements);
+byId('cancel-placements').addEventListener('click', () => byId('image-placement-dialog').close());
+byId('image-placement-dialog').addEventListener('close', () => { state.imageReview = null; });
 byId('close-settings').addEventListener('click', () => byId('settings-dialog').close());
-byId('settings-dialog').addEventListener('close', () => { byId('api-key').value = ''; });
+byId('settings-dialog').addEventListener('close', () => {
+  byId('api-key').value = '';
+  byId('eleven-key').value = '';
+});
 byId('settings-form').addEventListener('submit', (event) => {
   event.preventDefault();
   saveSettings();
 });
-byId('remove-key').addEventListener('click', () => saveSettings(true));
+byId('remove-key').addEventListener('click', () => saveSettings('gemini'));
+byId('remove-eleven-key').addEventListener('click', () => saveSettings('eleven'));
+byId('load-voices').addEventListener('click', loadVoices);
+byId('eleven-voice-list').addEventListener('change', (event) => {
+  if (event.target.value) byId('eleven-voice').value = event.target.value;
+});
+byId('get-eleven-key').addEventListener('click', async () => {
+  try {
+    await api.openExternal({ url: 'https://elevenlabs.io/app/developers/api-keys' });
+  } catch (error) {
+    settingsError(plainError(error));
+  }
+});
 byId('get-key').addEventListener('click', async () => {
   try {
     await api.openExternal({ url: 'https://aistudio.google.com/app/apikey' });

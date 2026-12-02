@@ -72,8 +72,8 @@ async function readCachedDuration(file) {
   }
 }
 
-function waveBytes(samples, sampleRate) {
-  const buffer = Buffer.allocUnsafe(44 + samples.length * 2);
+function pcmWave(pcm, sampleRate) {
+  const buffer = Buffer.allocUnsafe(44 + pcm.length);
   buffer.write('RIFF', 0, 'ascii');
   buffer.writeUInt32LE(buffer.length - 8, 4);
   buffer.write('WAVEfmt ', 8, 'ascii');
@@ -85,12 +85,29 @@ function waveBytes(samples, sampleRate) {
   buffer.writeUInt16LE(2, 32);
   buffer.writeUInt16LE(16, 34);
   buffer.write('data', 36, 'ascii');
-  buffer.writeUInt32LE(samples.length * 2, 40);
+  buffer.writeUInt32LE(pcm.length, 40);
+  pcm.copy(buffer, 44);
+  return buffer;
+}
+
+function waveBytes(samples, sampleRate) {
+  const pcm = Buffer.allocUnsafe(samples.length * 2);
   for (let index = 0; index < samples.length; index += 1) {
     const sample = Math.max(-1, Math.min(1, samples[index]));
-    buffer.writeInt16LE(Math.round(sample * (sample < 0 ? 32768 : 32767)), 44 + index * 2);
+    pcm.writeInt16LE(Math.round(sample * (sample < 0 ? 32768 : 32767)), index * 2);
   }
-  return buffer;
+  return pcmWave(pcm, sampleRate);
+}
+
+async function storeVoice(filename, contents, signal) {
+  const temporary = filename + '.' + randomUUID() + '.tmp';
+  try {
+    await fs.writeFile(temporary, contents, { signal, mode: 0o600 });
+    signal?.throwIfAborted();
+    await fs.rename(temporary, filename);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
 }
 
 function createVoiceEngine({ resourcesPath, cachePath }) {
@@ -158,14 +175,7 @@ function createVoiceEngine({ resourcesPath, cachePath }) {
     if (!audio?.samples?.length || !(audio.sampleRate > 0)) throw new Error('The local AI voice did not produce audio for a caption. Edit that line and try again.');
 
     await fs.mkdir(cachePath, { recursive: true });
-    const temporary = join(cachePath, `${key}.${randomUUID()}.tmp`);
-    try {
-      await fs.writeFile(temporary, waveBytes(audio.samples, audio.sampleRate), { signal });
-      signal?.throwIfAborted();
-      await fs.rename(temporary, path);
-    } finally {
-      await fs.rm(temporary, { force: true });
-    }
+    await storeVoice(path, waveBytes(audio.samples, audio.sampleRate), signal);
     return { path, duration: audio.samples.length / audio.sampleRate };
   }
 
@@ -207,4 +217,4 @@ function createVoiceEngine({ resourcesPath, cachePath }) {
   return { status, synthesize, align };
 }
 
-module.exports = { createVoiceEngine, splitCaptionPhrases };
+module.exports = { createVoiceEngine, pcmWave, readCachedDuration, splitCaptionPhrases, storeVoice };

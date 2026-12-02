@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const { availableParallelism } = require('node:os');
 const path = require('node:path');
 const { splitCaptionPhrases } = require('./voice.cjs');
+const { isPhoto } = require('./project.cjs');
 
 const FPS = 30;
 const SILENT_TIMELINE_RATE = 24000;
@@ -21,6 +22,7 @@ const FONT = process.platform === 'darwin' ? 'Helvetica Neue' : process.platform
 const FILTER_THREADS = String(APPLE_SILICON ? Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2))) : 2);
 const ACCENT = 'FFB7CE';
 const SDR_PARAMS = 'setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709';
+const usesInset = project => project.visualLayout === 'topic' || project.visualLayout === 'commentary';
 
 function abortIfNeeded(signal) {
   if (signal?.aborted) {
@@ -145,7 +147,10 @@ async function assignFootage(project, outputPath, indexOffset) {
     let theme;
     let secondary;
     const candidates = project.background === 'custom' && scene.visual !== 'footage' ? orderedImports : ordered;
-    if (scene.visual !== 'title') {
+    if (project.visualLayout === 'topic') {
+      if (scene.visual !== 'title') asset = chosenFootage(scene.clipPath, scene.clipId, assets, index, 'topic image');
+      secondary = chosenFootage(scene.secondaryClipPath, scene.secondaryClipId, assets, index, 'background');
+    } else if (scene.visual !== 'title') {
       asset = chosenFootage(scene.clipPath, scene.clipId, assets, index, 'primary');
       if (paired) {
         secondary = chosenFootage(scene.secondaryClipPath, scene.secondaryClipId, assets, index, 'second');
@@ -316,21 +321,40 @@ function captionCues(text, words, start, duration, timings, { portrait, wordStyl
   });
 }
 
+function narrationChunks(text, continuous) {
+  if (!continuous) return splitCaptionPhrases(text, { maxCharacters: 210, maxWords: 34 });
+  const chunks = [];
+  for (const sentence of splitCaptionPhrases(text, { maxCharacters: 1300, maxWords: 220 })) {
+    const previous = chunks.at(-1);
+    if (previous && previous.length + sentence.length + 1 <= 1300) chunks[chunks.length - 1] = previous + ' ' + sentence;
+    else chunks.push(sentence);
+  }
+  return chunks;
+}
+
 async function makeTimeline(project, scenes, fps, voiceEngine, cwd, signal, report) {
-  const groups = scenes.map(scene => splitCaptionPhrases(scene.narration, { maxCharacters: 210, maxWords: 34 }));
+  const groups = scenes.map(scene => narrationChunks(scene.narration, voiceEngine?.continuousSpeech));
   const count = groups.reduce((sum, group) => sum + group.length, 0);
   const narrated = project.narration !== false && count > 0;
   const captionOptions = { portrait: project.aspect === 'portrait', wordStyle: project.captionStyle === 'word' };
   const captionsEnabled = project.captionStyle !== 'off';
-  const inset = project.visualLayout === 'commentary';
+  const inset = usesInset(project);
   if (narrated && !voiceEngine) throw new Error('Local narration is unavailable. Check the voice model in Settings.');
-  const synthesize = async text => {
-    const { path: speechPath } = await voiceEngine.synthesize({ text, signal });
+  const synthesize = async (group, index) => {
+    const text = group[index];
+    const { path: speechPath, timings } = await voiceEngine.synthesize({
+      text, signal, previousText: group[index - 1], nextText: group[index + 1],
+    });
     abortIfNeeded(signal);
     const { pcm, rate } = wavSamples(await fs.readFile(speechPath));
-    return { pcm: trimPhrase(pcm, rate, text), rate };
+    const trimmed = trimPhrase(pcm, rate, text);
+    const removed = (trimmed.byteOffset - pcm.byteOffset) / 2 / rate;
+    const duration = trimmed.length / 2 / rate;
+    return { pcm: trimmed, rate, timings: timings?.map(({ start, end }) => ({
+      start: Math.max(0, start - removed), end: Math.min(duration, end - removed),
+    })) };
   };
-  const firstPhrase = narrated ? await synthesize(groups.find(group => group.length)[0]) : null;
+  const firstPhrase = narrated ? await synthesize(groups.find(group => group.length), 0) : null;
   const sampleRate = firstPhrase?.rate || SILENT_TIMELINE_RATE;
   const out = narrated ? await fs.open(path.join(cwd, 'narration.wav'), 'w') : null;
   let writtenSamples = 0;
@@ -344,11 +368,11 @@ async function makeTimeline(project, scenes, fps, voiceEngine, cwd, signal, repo
       scene.cues = [];
       let localSamples = groups[index].length ? Math.round((inset ? 0.07 : LEAD_SECONDS) * sampleRate) : 0;
       if (out) await appendBuffer(out, Buffer.alloc(localSamples * 2));
-      for (const text of groups[index]) {
+      for (const [position, text] of groups[index].entries()) {
         abortIfNeeded(signal);
         const start = localSamples / sampleRate;
         const words = spokenWords(text);
-        const speech = out ? (processed === 0 ? firstPhrase : await synthesize(text)) : null;
+        const speech = out ? (processed === 0 ? firstPhrase : await synthesize(groups[index], position)) : null;
         if (speech) {
           if (speech.rate !== sampleRate) throw new Error('The narration engine changed sample rates between sentences.');
           await appendBuffer(out, speech.pcm);
@@ -357,7 +381,9 @@ async function makeTimeline(project, scenes, fps, voiceEngine, cwd, signal, repo
           localSamples += Math.round(Math.max(0.8, Array.from(text).length / 14) * sampleRate);
         }
         if (captionsEnabled) {
-          const timings = speech ? await voiceEngine.align?.({ words, ...speech, signal }) : null;
+          const exact = speech?.timings;
+          const timings = exact?.length === words.length && exact.every(({ start, end }) => end > start) ? exact
+            : speech ? await voiceEngine.align?.({ words, ...speech, signal }) : null;
           if (speech && !timings) unaligned += 1;
           scene.cues.push(...captionCues(text, words, start, localSamples / sampleRate - start, timings, captionOptions));
         }
@@ -518,7 +544,7 @@ function makeOverlay(project, scene) {
   const portrait = project.aspect === 'portrait';
   const [width, height] = portrait ? [1080, 1920] : [1920, 1080];
   const footage = Boolean(scene.asset);
-  const inset = project.visualLayout === 'commentary' && Boolean(scene.secondary);
+  const inset = usesInset(project) && Boolean(scene.secondary);
   const blur = project.visualLayout === 'blur' && footage;
   const split = Boolean(scene.secondary) && !inset;
   const frame = inset ? insetFrame(portrait, width, height) : null;
@@ -544,6 +570,11 @@ function makeOverlay(project, scene) {
   const x = portrait ? 74 : footage ? 96 : 150;
   const textWidth = portrait ? 920 : split ? 980 : footage ? 1050 : 1490;
   const compact = inset || blur;
+  if (frame && !footage) {
+    rounded(frame.x, frame.y, frame.w, frame.h, 13, '1B1514', '08');
+    const title = fitText(scene.heading || project.title, frame.w - 110, () => 3, 74, 48);
+    label('Heading', width / 2, frame.y + frame.h / 2, title.size, title.lines, { align: 5 });
+  }
   const headline = compact ? '' : scene.heading || (!footage && !scene.overlay ? project.title : '');
   const textLength = String(headline || '').length + String(scene.overlay || '').length;
   const copyEnd = footage ? Math.min(scene.duration, Math.max(3.2, textLength / 15 + 1.5)) : scene.duration;
@@ -658,6 +689,7 @@ function makeOverlay(project, scene) {
 }
 
 function clipOffset(scene, clipLength, warnings, second = false) {
+  if (isPhoto((second ? scene.secondary : scene.asset)?.path)) return 0;
   const requestedStart = second ? scene.secondaryClipStartSeconds : scene.clipStartSeconds;
   if (requestedStart != null && requestedStart !== '' && Number.isFinite(Number(requestedStart))) {
     const requested = Math.max(0, Number(requestedStart));
@@ -677,10 +709,11 @@ function clipOffset(scene, clipLength, warnings, second = false) {
 }
 
 function footageInput(asset, offset, fps) {
-  const still = /\.(?:png|jpe?g|bmp|webp)$/i.test(asset.path);
+  const still = isPhoto(asset.path);
   const motion = ['-stream_loop', '-1', ...(offset > 0 ? ['-ss', offset.toFixed(4)] : [])];
   const decodeThreads = APPLE_SILICON ? ['-threads', '2'] : [];
-  return [...(still ? ['-loop', '1', '-framerate', String(fps)] : motion), ...decodeThreads, '-i', asset.path];
+  return [...(still ? ['-f', 'image2', '-pattern_type', 'none', '-loop', '1', '-framerate', String(fps)] : motion),
+    ...decodeThreads, '-i', asset.path];
 }
 
 function frameFootage(scene, width, height, fps, { second = false, center = false, fill = false } = {}) {
@@ -737,21 +770,22 @@ async function renderScene({ project, scene, index, width, height, fps, cwd, ffm
   let input;
   let filters;
   let video;
-  if (scene.asset) {
-    input = footageInput(scene.asset, scene.offset, fps);
-    const inset = project.visualLayout === 'commentary' && scene.secondary;
+  const inset = usesInset(project) && scene.secondary;
+  if (scene.asset || inset) {
+    input = scene.asset ? footageInput(scene.asset, scene.offset, fps) : [];
     const blurred = project.visualLayout === 'blur';
     const portrait = project.aspect === 'portrait';
     let graph;
     if (inset) {
       const frame = insetFrame(portrait, width, height);
       input.push(...footageInput(scene.secondary, scene.secondaryOffset, fps));
-      graph = [
+      const background = '[' + (scene.asset ? 1 : 0) + ':v:0]' +
+        frameFootage(scene, width, height, fps, { center: true, fill: true }) + ',eq=brightness=-0.055:saturation=0.9';
+      graph = scene.asset ? [
+        background + '[background]',
         '[0:v:0]' + frameFootage(scene, frame.w, frame.h, fps, { center: true }) + '[inset]',
-        '[1:v:0]' + frameFootage(scene, width, height, fps, { center: true, fill: true }) +
-          ',eq=brightness=-0.055:saturation=0.9[background]',
         '[background][inset]overlay=x=' + frame.x + ':y=' + frame.y + ':shortest=1,' + finish + '[out]',
-      ];
+      ] : [background + ',' + finish + '[out]'];
     } else if (blurred) {
       const smallW = Math.ceil(width / 8) * 2;
       const smallH = Math.ceil(height / 8) * 2;
@@ -845,7 +879,7 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
   try {
     const scenes = await assignFootage(project, target, sceneIndexOffset);
     const clipLengths = await confirmFootage(scenes, ffprobePath, temp, signal);
-    const inset = project.visualLayout === 'commentary';
+    const inset = usesInset(project);
     const blur = project.visualLayout === 'blur';
     const highFrameRate = inset && scenes.some(scene => (scene.secondary?.frameRate || 0) >= 49 || (scene.asset?.frameRate || 0) >= 49);
     const fps = highFrameRate ? 60 : FPS;
@@ -865,6 +899,7 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
     if (unaligned) warnings.push('Caption timing was estimated for ' + unaligned +
       (unaligned === 1 ? ' line.' : ' lines.') + ' Review those captions against the narration.');
     let previous;
+    const duration = scenes.reduce((seconds, scene) => seconds + scene.duration, 0);
     for (const scene of scenes) {
       if (scene.asset) scene.offset = clipOffset(scene, clipLengths.get(scene.asset.path), warnings);
       else if (scene.visual === 'footage') warnings.push('Scene ' + (scene.index + 1) + ' uses a title because footage is unavailable.');
@@ -873,14 +908,16 @@ async function renderVideo({ project, outputPath, ffmpegPath, ffprobePath, voice
         const follows = inset && scene.secondaryClipStartSeconds == null && previous?.secondary &&
           samePath(scene.secondary.path, previous.secondary.path);
         const next = follows ? previous.secondaryOffset + previous.duration : 0;
-        scene.secondaryOffset = follows ? (length > 0 ? next % length : next) : clipOffset(scene, length, warnings, true);
+        scene.secondaryOffset = follows ? (length > 0 ? next % length : next)
+          : project.visualLayout === 'topic' && scene.secondaryClipStartSeconds == null
+            ? Math.max(0, length - duration) * (hash(project.backgroundSeed || project.title) % 1000 / 1000)
+            : clipOffset(scene, length, warnings, true);
       }
       if (scene.narrationExtended) warnings.push('Scene ' + (scene.index + 1) + ' was extended to ' + scene.duration.toFixed(1) + ' seconds to keep the narration intact.');
       previous = scene;
     }
     const width = (project.aspect === 'portrait' ? 1080 : 1920) / (preview ? 2 : 1);
     const height = (project.aspect === 'portrait' ? 1920 : 1080) / (preview ? 2 : 1);
-    const duration = scenes.reduce((seconds, scene) => seconds + scene.duration, 0);
     async function renderSegments(encoder) {
       const segments = [];
       let completed = 0;
